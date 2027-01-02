@@ -1,0 +1,192 @@
+///|
+type TestVector = #(len : Int32, hash : String, keyed : String, derive : String)
+
+///|
+type VectorSuite = #(key : Bytes, ctx : String, buf : Bytes)
+
+///|
+fn make_b3_input(len : Int32) -> Bytes {
+  Bytes::makei(len, fn(i) { (i % 251).to_byte() })
+}
+
+///|
+fn verify_vector(vec : TestVector) using (suite : VectorSuite) -> Unit raise {
+  let #(key~, ctx~, buf~) = suite
+  let #(len~, hash~, keyed~, derive~) = vec
+  assert_eq(@blake3.hash(buf[:len]).to_hex(), hash)
+  assert_eq(@blake3.keyed_hash(key[:], buf[:len]).to_hex(), keyed)
+  assert_eq(@blake3.derive_key(ctx, buf[:len]).to_hex(), derive)
+}
+
+///|
+test "blake3 public API matches official test vectors across 26 lengths x 3 modes" {
+  let key : Bytes = b"whats the Elvish word for friend"
+  let ctx = "BLAKE3 2019-12-27 16:29:52 test vectors context"
+  let buf = make_b3_input(102400)
+  given suite : VectorSuite = #(key~, ctx~, buf~)
+  let vectors : Array[TestVector] = [
+    #(
+      len = 0,
+      hash = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      keyed = "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26",
+      derive = "2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d",
+    ),
+    #(
+      len = 1,
+      hash = "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
+      keyed = "6d7878dfff2f485635d39013278ae14f1454b8c0a3a2d34bc1ab38228a80c95b",
+      derive = "b3e2e340a117a499c6cf2398a19ee0d29cca2bb7404c73063382693bf66cb06c",
+    ),
+    #(
+      len = 2,
+      hash = "7b7015bb92cf0b318037702a6cdd81dee41224f734684c2c122cd6359cb1ee63",
+      keyed = "5392ddae0e0a69d5f40160462cbd9bd889375082ff224ac9c758802b7a6fd20a",
+      derive = "1f166565a7df0098ee65922d7fea425fb18b9943f19d6161e2d17939356168e6",
+    ),
+    #(
+      len = 3,
+      hash = "e1be4d7a8ab5560aa4199eea339849ba8e293d55ca0a81006726d184519e647f",
+      keyed = "39e67b76b5a007d4921969779fe666da67b5213b096084ab674742f0d5ec62b9",
+      derive = "440aba35cb006b61fc17c0529255de438efc06a8c9ebf3f2ddac3b5a86705797",
+    ),
+    #(
+      len = 63,
+      hash = "e9bc37a594daad83be9470df7f7b3798297c3d834ce80ba85d6e207627b7db7b",
+      keyed = "bb1eb5d4afa793c1ebdd9fb08def6c36d10096986ae0cfe148cd101170ce37ae",
+      derive = "b6451e30b953c206e34644c6803724e9d2725e0893039cfc49584f991f451af3",
+    ),
+    #(
+      len = 64,
+      hash = "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98",
+      keyed = "ba8ced36f327700d213f120b1a207a3b8c04330528586f414d09f2f7d9ccb7e6",
+      derive = "a5c4a7053fa86b64746d4bb688d06ad1f02a18fce9afd3e818fefaa7126bf73e",
+    ),
+    #(
+      len = 65,
+      hash = "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee",
+      keyed = "c0a4edefa2d2accb9277c371ac12fcdbb52988a86edc54f0716e1591b4326e72",
+      derive = "51fd05c3c1cfbc8ed67d139ad76f5cf8236cd2acd26627a30c104dfd9d3ff8a8",
+    ),
+    #(
+      len = 127,
+      hash = "d81293fda863f008c09e92fc382a81f5a0b4a1251cba1634016a0f86a6bd640d",
+      keyed = "c64200ae7dfaf35577ac5a9521c47863fb71514a3bcad18819218b818de85818",
+      derive = "c91c090ceee3a3ac81902da31838012625bbcd73fcb92e7d7e56f78deba4f0c3",
+    ),
+    #(
+      len = 128,
+      hash = "f17e570564b26578c33bb7f44643f539624b05df1a76c81f30acd548c44b45ef",
+      keyed = "b04fe15577457267ff3b6f3c947d93be581e7e3a4b018679125eaf86f6a628ec",
+      derive = "81720f34452f58a0120a58b6b4608384b5c51d11f39ce97161a0c0e442ca0225",
+    ),
+    #(
+      len = 129,
+      hash = "683aaae9f3c5ba37eaaf072aed0f9e30bac0865137bae68b1fde4ca2aebdcb12",
+      keyed = "d4a64dae6cdccbac1e5287f54f17c5f985105457c1a2ec1878ebd4b57e20d38f",
+      derive = "938d2d4435be30eafdbb2b7031f7857c98b04881227391dc40db3c7b21f41fc1",
+    ),
+    #(
+      len = 1023,
+      hash = "10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11",
+      keyed = "c951ecdf03288d0fcc96ee3413563d8a6d3589547f2c2fb36d9786470f1b9d6e",
+      derive = "74a16c1c3d44368a86e1ca6df64be6a2f64cce8f09220787450722d85725dea5",
+    ),
+    #(
+      len = 1024,
+      hash = "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7",
+      keyed = "75c46f6f3d9eb4f55ecaaee480db732e6c2105546f1e675003687c31719c7ba4",
+      derive = "7356cd7720d5b66b6d0697eb3177d9f8d73a4a5c5e968896eb6a689684302706",
+    ),
+    #(
+      len = 1025,
+      hash = "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444",
+      keyed = "357dc55de0c7e382c900fd6e320acc04146be01db6a8ce7210b7189bd664ea69",
+      derive = "effaa245f065fbf82ac186839a249707c3bddf6d3fdda22d1b95a3c970379bcb",
+    ),
+    #(
+      len = 2048,
+      hash = "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a",
+      keyed = "879cf1fa2ea0e79126cb1063617a05b6ad9d0b696d0d757cf053439f60a99dd1",
+      derive = "7b2945cb4fef70885cc5d78a87bf6f6207dd901ff239201351ffac04e1088a23",
+    ),
+    #(
+      len = 2049,
+      hash = "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030",
+      keyed = "9f29700902f7c86e514ddc4df1e3049f258b2472b6dd5267f61bf13983b78dd5",
+      derive = "2ea477c5515cc3dd606512ee72bb3e0e758cfae7232826f35fb98ca1bcbdf273",
+    ),
+    #(
+      len = 3072,
+      hash = "b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2",
+      keyed = "044a0e7b172a312dc02a4c9a818c036ffa2776368d7f528268d2e6b5df191770",
+      derive = "050df97f8c2ead654d9bb3ab8c9178edcd902a32f8495949feadcc1e0480c46b",
+    ),
+    #(
+      len = 4095,
+      hash = "0cdbdde4d038f0509412a5d1c3b1fb767d5e8c8a0eb2aae963fd36d1f544791a",
+      keyed = "3d8099f6482bf5616d38131763a0e452384881d2e4f81c89a0837cf4753c4ef4",
+      derive = "0b8898af536123e9128ec9db7d22fb2548b9cf9288fcd350d7ae54c9cf3faf81",
+    ),
+    #(
+      len = 4096,
+      hash = "015094013f57a5277b59d8475c0501042c0b642e531b0a1c8f58d2163229e969",
+      keyed = "befc660aea2f1718884cd8deb9902811d332f4fc4a38cf7c7300d597a081bfc0",
+      derive = "1e0d7f3db8c414c97c6307cbda6cd27ac3b030949da8e23be1a1a924ad2f25b9",
+    ),
+    #(
+      len = 4097,
+      hash = "9b4052b38f1c5fc8b1f9ff7ac7b27cd242487b3d890d15c96a1c25b8aa0fb995",
+      keyed = "00df940cd36bb9fa7cbbc3556744e0dbc8191401afe70520ba292ee3ca80abbc",
+      derive = "aca51029626b55fda7117b42a7c211f8c6e9ba4fe5b7a8ca922f34299500ead8",
+    ),
+    #(
+      len = 5120,
+      hash = "9cadc15fed8b5d854562b26a9536d9707cadeda9b143978f319ab34230535833",
+      keyed = "2c493e48e9b9bf31e0553a22b23503c0a3388f035cece68eb438d22fa1943e20",
+      derive = "7a7acac8a02adcf3038d74cdd1d34527de8a0fcc0ee3399d1262397ce5817f60",
+    ),
+    #(
+      len = 8192,
+      hash = "aae792484c8efe4f19e2ca7d371d8c467ffb10748d8a5a1ae579948f718a2a63",
+      keyed = "dc9637c8845a770b4cbf76b8daec0eebf7dc2eac11498517f08d44c8fc00d58a",
+      derive = "ad01d7ae4ad059b0d33baa3c01319dcf8088094d0359e5fd45d6aeaa8b2d0c3d",
+    ),
+    #(
+      len = 16384,
+      hash = "f875d6646de28985646f34ee13be9a576fd515f76b5b0a26bb324735041ddde4",
+      keyed = "9e9fc4eb7cf081ea7c47d1807790ed211bfec56aa25bb7037784c13c4b707b0d",
+      derive = "160e18b5878cd0df1c3af85eb25a0db5344d43a6fbd7a8ef4ed98d0714c3f7e1",
+    ),
+    #(
+      len = 32768,
+      hash = "162183d1f9184474f5a5c9e6224e66720cdb6523f822e52d9b1efa30893f48f9",
+      keyed = "b55ea5b43fc6d975a3084de4a7947e3416bdcfc67f090999f54903e1298e6b0f",
+      derive = "74f1ef1f6e8645f358b879bef080c70ab4acbc05c2b9033757b2d20b996fac88",
+    ),
+    #(
+      len = 65536,
+      hash = "68d647e619a930e7b1082f74f334b0c65a315725569bdc123f0ee11881717bfe",
+      keyed = "160fb7538a11d83b9b311825a6baef08484d6aabb8276900a1fb08648085cca2",
+      derive = "18a76cadb7e87ef4ed8faa11a9f79a0561dfc2b49e00d2c654405f479bcf34c8",
+    ),
+    #(
+      len = 65537,
+      hash = "7c99f9840a73dfcb6e5bfe4ff6d1558acab7e015640790c26411818bdbe17eca",
+      keyed = "8f9e30b67fc0c4c1d0d5fb87e183d48248d97712223b73a8e1721a77c88c6e1d",
+      derive = "a3c91edd6f41668e7e0b1a54326b3f03b7a3172aeef7eb7492f6d771d3536934",
+    ),
+    #(
+      len = 102400,
+      hash = "bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085",
+      keyed = "1c35d1a5811083fd7119f5d5d1ba027b4d01c0c6c49fb6ff2cf75393ea5db4a7",
+      derive = "4652cff7a3f385a6103b5c260fc1593e13c778dbe608efb092fe7ee69df6e9c6",
+    ),
+  ]
+  for entry in vectors {
+    verify_vector(entry)
+  }
+  assert_eq(
+    @blake3.hash_hex(b"hello world" [:]),
+    "d74981efa70a0c880b8d8c1985d075dbcbf679b99a5f9914e5aaf96b831a9e24",
+  )
+}

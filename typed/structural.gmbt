@@ -1,0 +1,409 @@
+///|
+/// Canonical domain-separated structural BLAKE3 hashing over arbitrary
+/// `pub(all) struct`s (`FromStruct[T]`), `#(...)` `NamedTuple` rows, and
+/// positional `Tuple`s via `All[R, Blake3Hash]` + `#inline match` + `#graft.monomorph`.
+
+///|
+/// Canonical cryptographic hashing trait for values fed into a `@blake3.Hasher`.
+/// All built-in implementations use unambiguous type tags and little-endian
+/// length framing to prevent concatenation or prefix-extension collisions.
+pub(open) trait Blake3Hash {
+  hash_into(Self, @blake3.Hasher) -> Unit
+}
+
+///|
+#doc(hidden)
+pub fn write_u8(h : @blake3.Hasher, b : Byte) -> Unit {
+  let buf = FixedArray::make(1, b)
+  h.update(buf.unsafe_reinterpret_as_bytes()[:])
+}
+
+///|
+fn write_u16_le(h : @blake3.Hasher, v : UInt16) -> Unit {
+  let u = v.to_uint()
+  let buf = FixedArray::make(2, b'\x00')
+  buf[0] = (u & 0xFFU).reinterpret_as_int().to_byte()
+  buf[1] = ((u >> 8) & 0xFFU).reinterpret_as_int().to_byte()
+  h.update(buf.unsafe_reinterpret_as_bytes()[:])
+}
+
+///|
+fn write_u32_le(h : @blake3.Hasher, v : UInt32) -> Unit {
+  let buf = FixedArray::make(4, b'\x00')
+  buf[0] = (v & 0xFFU).reinterpret_as_int().to_byte()
+  buf[1] = ((v >> 8) & 0xFFU).reinterpret_as_int().to_byte()
+  buf[2] = ((v >> 16) & 0xFFU).reinterpret_as_int().to_byte()
+  buf[3] = ((v >> 24) & 0xFFU).reinterpret_as_int().to_byte()
+  h.update(buf.unsafe_reinterpret_as_bytes()[:])
+}
+
+///|
+fn write_u64_le(h : @blake3.Hasher, v : UInt64) -> Unit {
+  let buf = FixedArray::make(8, b'\x00')
+  for i in 0..<8 {
+    buf[i] = ((v >> (i * 8)) & 0xFFUL).to_uint().reinterpret_as_int().to_byte()
+  }
+  h.update(buf.unsafe_reinterpret_as_bytes()[:])
+}
+
+///|
+fn write_tagged_bytes(
+  h : @blake3.Hasher,
+  tag : Byte,
+  data : BytesView,
+) -> Unit {
+  write_u8(h, tag)
+  write_u64_le(h, data.length().to_uint64())
+  h.update(data)
+}
+
+///|
+#doc(hidden)
+pub fn write_field_label(h : @blake3.Hasher, name : String) -> Unit {
+  let encoded = @utf8.encode(name[:])
+  write_tagged_bytes(h, b'\x46', encoded[:])
+}
+
+///|
+pub impl Blake3Hash for Unit with fn hash_into(self, h) {
+  ignore(self)
+  write_u8(h, b'\x00')
+}
+
+///|
+pub impl Blake3Hash for Bool with fn hash_into(self, h) {
+  write_u8(h, b'\x01')
+  write_u8(h, if self { b'\x01' } else { b'\x00' })
+}
+
+///|
+pub impl Blake3Hash for Byte with fn hash_into(self, h) {
+  write_u8(h, b'\x02')
+  write_u8(h, self)
+}
+
+///|
+pub impl Blake3Hash for Int16 with fn hash_into(self, h) {
+  write_u8(h, b'\x03')
+  write_u16_le(h, self.reinterpret_as_uint16())
+}
+
+///|
+pub impl Blake3Hash for UInt16 with fn hash_into(self, h) {
+  write_u8(h, b'\x04')
+  write_u16_le(h, self)
+}
+
+///|
+pub impl Blake3Hash for Int32 with fn hash_into(self, h) {
+  write_u8(h, b'\x05')
+  write_u32_le(h, self.reinterpret_as_uint())
+}
+
+///|
+pub impl Blake3Hash for UInt32 with fn hash_into(self, h) {
+  write_u8(h, b'\x06')
+  write_u32_le(h, self)
+}
+
+///|
+pub impl Blake3Hash for Int64 with fn hash_into(self, h) {
+  write_u8(h, b'\x07')
+  write_u64_le(h, self.reinterpret_as_uint64())
+}
+
+///|
+pub impl Blake3Hash for UInt64 with fn hash_into(self, h) {
+  write_u8(h, b'\x08')
+  write_u64_le(h, self)
+}
+
+///|
+pub impl Blake3Hash for Float with fn hash_into(self, h) {
+  write_u8(h, b'\x09')
+  write_u32_le(h, self.reinterpret_as_uint())
+}
+
+///|
+pub impl Blake3Hash for Double with fn hash_into(self, h) {
+  write_u8(h, b'\x0A')
+  write_u64_le(h, self.reinterpret_as_uint64())
+}
+
+///|
+pub impl Blake3Hash for Char with fn hash_into(self, h) {
+  write_u8(h, b'\x0B')
+  write_u32_le(h, self.to_int().reinterpret_as_uint())
+}
+
+///|
+pub impl Blake3Hash for String with fn hash_into(self, h) {
+  let utf8 = @utf8.encode(self[:])
+  write_tagged_bytes(h, b'\x0C', utf8[:])
+}
+
+///|
+pub impl Blake3Hash for Bytes with fn hash_into(self, h) {
+  write_tagged_bytes(h, b'\x0D', self[:])
+}
+
+///|
+pub impl Blake3Hash for BytesView with fn hash_into(self, h) {
+  write_tagged_bytes(h, b'\x0D', self)
+}
+
+///|
+pub impl Blake3Hash for @blake3.Hash with fn hash_into(self, h) {
+  write_tagged_bytes(h, b'\x0E', self.to_bytes()[:])
+}
+
+///|
+pub impl[T : Blake3Hash] Blake3Hash for Option[T] with fn hash_into(self, h) {
+  match self {
+    None => write_u8(h, b'\x10')
+    Some(v) => {
+      write_u8(h, b'\x11')
+      Blake3Hash::hash_into(v, h)
+    }
+  }
+}
+
+///|
+pub impl[T : Blake3Hash] Blake3Hash for Array[T] with fn hash_into(self, h) {
+  write_u8(h, b'\x12')
+  write_u64_le(h, self.length().to_uint64())
+  for item in self {
+    Blake3Hash::hash_into(item, h)
+  }
+}
+
+///|
+pub impl[A : Blake3Hash, B : Blake3Hash] Blake3Hash for (
+  A,
+  B,
+) with fn hash_into(self, h) {
+  write_u8(h, b'\x53')
+  Blake3Hash::hash_into(self.0, h)
+  Blake3Hash::hash_into(self.1, h)
+  write_u8(h, b'\x54')
+}
+
+///|
+pub impl[A : Blake3Hash, B : Blake3Hash, C : Blake3Hash] Blake3Hash for (
+  A,
+  B,
+  C,
+) with fn hash_into(self, h) {
+  write_u8(h, b'\x53')
+  Blake3Hash::hash_into(self.0, h)
+  Blake3Hash::hash_into(self.1, h)
+  Blake3Hash::hash_into(self.2, h)
+  write_u8(h, b'\x54')
+}
+
+///|
+pub impl[A : Blake3Hash, B : Blake3Hash, C : Blake3Hash, D : Blake3Hash] Blake3Hash for (
+  A,
+  B,
+  C,
+  D,
+) with fn hash_into(self, h) {
+  write_u8(h, b'\x53')
+  Blake3Hash::hash_into(self.0, h)
+  Blake3Hash::hash_into(self.1, h)
+  Blake3Hash::hash_into(self.2, h)
+  Blake3Hash::hash_into(self.3, h)
+  write_u8(h, b'\x54')
+}
+
+///|
+/// Feeds a single `Blake3Hash` value into `h`.
+pub fn[T : Blake3Hash] hash_value_into(h : @blake3.Hasher, value : T) -> Unit {
+  Blake3Hash::hash_into(value, h)
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple] hash_row_fields_into(
+  h : @blake3.Hasher,
+  row : R,
+) -> Unit where All[R, Blake3Hash] {
+  #inline match R {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(row)
+      write_field_label(h, @tuple.label_name[K]())
+      hash_value_into(h, v)
+      hash_row_fields_into[Rest](h, rest)
+    }
+  }
+}
+
+///|
+/// Feeds every field of a `NamedTuple` row into `h` with balanced Dyck framing
+/// (`0x51 ... 0x52`) and compile-time field-name domain separation (`@tuple.label_name[K]()`).
+#graft.monomorph
+pub fn[R : NamedTuple] hash_row_into(
+  h : @blake3.Hasher,
+  row : R,
+) -> Unit where All[R, Blake3Hash] {
+  write_u8(h, b'\x51')
+  hash_row_fields_into[R](h, row)
+  write_u8(h, b'\x52')
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[T : Tuple] hash_tuple_elems_into(
+  h : @blake3.Hasher,
+  tup : T,
+) -> Unit where All[T, Blake3Hash] {
+  #inline match T {
+    () => ()
+    (H, ..Tail) => {
+      let (head, tail) = @tuple.split_head(tup)
+      hash_value_into(h, head)
+      hash_tuple_elems_into[Tail](h, tail)
+    }
+  }
+}
+
+///|
+/// Feeds every element of a positional `Tuple` into `h` in index order
+/// with balanced Dyck framing (`0x53 ... 0x54`).
+#graft.monomorph
+pub fn[T : Tuple] hash_tuple_into(
+  h : @blake3.Hasher,
+  tup : T,
+) -> Unit where All[T, Blake3Hash] {
+  write_u8(h, b'\x53')
+  hash_tuple_elems_into[T](h, tup)
+  write_u8(h, b'\x54')
+}
+
+///|
+/// Orphan-free structural BLAKE3 hasher for any accessible `pub(all) struct`
+/// (record or tuple struct) whose fields satisfy `Blake3Hash`.
+#graft.monomorph
+pub fn[T] hash_struct_into(
+  h : @blake3.Hasher,
+  value : T,
+) -> Unit where All[FromStruct[T], Blake3Hash] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => hash_row_into[R](h, @tuple.from_struct(value))
+    P : Tuple => hash_tuple_into[P](h, @tuple.from_struct(value))
+    _ =>
+      @graft.compile_error!(
+        "hash_struct_into requires an accessible struct whose FromStruct[T] is a NamedTuple or Tuple",
+      )
+  }
+}
+
+///|
+/// Feeds any accessible `pub(all) struct` into an ambient `using (h : @blake3.Hasher)`.
+#graft.monomorph
+pub fn[T] hash_struct_with(value : T) using (
+  h : @blake3.Hasher,
+) -> Unit where All[FromStruct[T], Blake3Hash] {
+  hash_struct_into[T](h, value)
+}
+
+///|
+/// Computes the canonical 32-byte BLAKE3 hash of any `NamedTuple` row.
+#graft.monomorph
+pub fn[R : NamedTuple] hash_row(
+  row : R,
+) -> @blake3.Hash where All[R, Blake3Hash] {
+  let h = @blake3.Hasher::new()
+  hash_row_into[R](h, row)
+  h.finalize()
+}
+
+///|
+/// Computes the canonical 32-byte BLAKE3 hash of any positional `Tuple`.
+#graft.monomorph
+pub fn[T : Tuple] hash_tuple(tup : T) -> @blake3.Hash where All[T, Blake3Hash] {
+  let h = @blake3.Hasher::new()
+  hash_tuple_into[T](h, tup)
+  h.finalize()
+}
+
+///|
+/// Computes a fixed-length `N`-byte BLAKE3 XOF digest of any `NamedTuple` row.
+#graft.monomorph
+pub fn[const N : Int, R : NamedTuple] hash_row_xof(
+  row : R,
+) -> ValidDigest[N] where All[R, Blake3Hash] {
+  let h = @blake3.Hasher::new()
+  hash_row_into[R](h, row)
+  xof_read[N](h.finalize_xof())
+}
+
+///|
+/// Computes the canonical 32-byte BLAKE3 hash of any accessible `pub(all) struct`.
+#graft.monomorph
+pub fn[T] hash_struct(
+  value : T,
+) -> @blake3.Hash where All[FromStruct[T], Blake3Hash] {
+  let h = @blake3.Hasher::new()
+  hash_struct_into[T](h, value)
+  h.finalize()
+}
+
+///|
+/// Computes a fixed-length `N`-byte BLAKE3 XOF digest of any accessible `pub(all) struct`.
+#graft.monomorph
+pub fn[const N : Int, T] hash_struct_xof(
+  value : T,
+) -> ValidDigest[N] where All[FromStruct[T], Blake3Hash] {
+  let h = @blake3.Hasher::new()
+  hash_struct_into[T](h, value)
+  xof_read[N](h.finalize_xof())
+}
+
+///|
+/// Computes a domain-separated 32-byte `DomainDigest[Domain, 32]` of any
+/// accessible `pub(all) struct` under compile-time KDF context `Domain`.
+#graft.monomorph
+pub fn[Domain : Label, T] hash_struct_domain(
+  value : T,
+) -> ValidDomainDigest[Domain, 32] where All[FromStruct[T], Blake3Hash] {
+  #inline match LabelEq[Domain, ""] {
+    true =>
+      @graft.compile_error!("blake3/typed: Domain label must be non-empty")
+    false => {
+      let h = @blake3.Hasher::new_derive_key(@tuple.label_name[Domain]())
+      hash_struct_into[T](h, value)
+      make_domain_digest[Domain, 32](h.finalize().to_bytes())
+    }
+  }
+}
+
+///|
+/// Computes a domain-separated `N`-byte `DomainDigest[Domain, N]` of any
+/// accessible `pub(all) struct` under compile-time KDF context `Domain`.
+#graft.monomorph
+pub fn[Domain : Label, const N : Int, T] hash_struct_domain_xof(
+  value : T,
+) -> ValidDomainDigest[Domain, N] where All[FromStruct[T], Blake3Hash] {
+  #inline match LabelEq[Domain, ""] {
+    true =>
+      @graft.compile_error!("blake3/typed: Domain label must be non-empty")
+    false =>
+      #inline match N <= 0 {
+        true =>
+          @graft.compile_error!(
+            "blake3/typed: DomainDigest length N must be positive",
+          )
+        false => {
+          let h = @blake3.Hasher::new_derive_key(@tuple.label_name[Domain]())
+          hash_struct_into[T](h, value)
+          make_domain_digest[Domain, N](
+            read_xof_bytes(h.finalize_xof(), @tuple.const_int[N]()),
+          )
+        }
+      }
+  }
+}

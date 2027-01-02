@@ -1,0 +1,117 @@
+///|
+type RoundExpectation = #(round : Int32, perm : Array[Int32])
+
+///|
+type MacroCase = #(
+  body : String,
+  expect_ok : Bool,
+  required : Array[String],
+  forbidden : Array[String],
+)
+
+///|
+fn decl_out_debug(out : @elab.DeclOut) -> String {
+  match out {
+    Items(items~, ..) | Replace(items) => items.render_debug()
+  }
+}
+
+///|
+fn make_site(raw_body : String) -> @elab.DeclSite {
+  @elab.DeclSite::ConstExpr(
+    macro_alias="blake3_gen",
+    name="unroll_compress",
+    const_name="Blake3Unrolled",
+    is_pub=false,
+    delim="brace",
+    args=[],
+    raw_body~,
+    span=@elab.Span::empty(),
+  )
+}
+
+///|
+fn check_macro_case(spec : MacroCase) -> Unit raise {
+  let #(body~, expect_ok~, required~, forbidden~) = spec
+  let ctx = @elab.DeclCtx::mock()
+  let mut got_ok = false
+  let mut code = ""
+  try {
+    let out = @macros.macro_unroll_compress(ctx, make_site(body))
+    got_ok = true
+    code = decl_out_debug(out)
+  } catch {
+    @elab.ElabFail::Failed(_) => got_ok = false
+    err => raise err
+  }
+  assert_eq(got_ok, expect_ok)
+  for snippet in required {
+    assert_true(code.contains(snippet))
+  }
+  for snippet in forbidden {
+    assert_true(!code.contains(snippet))
+  }
+}
+
+///|
+test "blake3/internal/macros: 7-round message schedule matches BLAKE3 specification" {
+  let sched = @macros.compute_schedule(7)
+  assert_eq(sched.length(), 7)
+  let expected : Array[RoundExpectation] = [
+    #(round = 0, perm = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+    #(round = 1, perm = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]),
+    #(round = 2, perm = [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1]),
+    #(round = 3, perm = [10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6]),
+    #(round = 4, perm = [12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4]),
+    #(round = 5, perm = [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7]),
+    #(round = 6, perm = [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13]),
+  ]
+  for entry in expected {
+    let #(round~, perm~) = entry
+    assert_eq(sched[round], perm)
+  }
+}
+
+///|
+test "blake3/internal/macros: unroll_compress emits aliasing-safe 7-round code and rejects invalid counts" {
+  let cases : Array[MacroCase] = [
+    #(
+      body = "7",
+      expect_ok = true,
+      required = [
+        "fn compress_unrolled(",
+        "fn compress_cv_unrolled(",
+        "let mut v0 = cv[0]",
+        "let m15 = block_words[15]",
+        "v0 = v0 + v4 + m11",
+        "v0 = v0 + v4 + m15",
+        "out[8] = v8 ^ cv[0]",
+        "out[0] = v0 ^ v8",
+        "out[15] = v15 ^ cv[7]",
+        "out[7] = v7 ^ v15",
+        "out_cv[7] = v7 ^ v15",
+      ],
+      forbidden = ["blake3_permute"],
+    ),
+    #(body = "0", expect_ok = false, required = [], forbidden = []),
+    #(body = "-3", expect_ok = false, required = [], forbidden = []),
+    #(body = "13", expect_ok = false, required = [], forbidden = []),
+    #(body = "abc", expect_ok = false, required = [], forbidden = []),
+  ]
+  for c in cases {
+    check_macro_case(c)
+  }
+  let ok_out = @macros.macro_unroll_compress(
+    @elab.DeclCtx::mock(),
+    make_site("7"),
+  )
+  let code = decl_out_debug(ok_out)
+  assert_true(
+    code.find("out[8] = v8 ^ cv[0]").unwrap() <
+      code.find("out[0] = v0 ^ v8").unwrap(),
+  )
+  assert_true(
+    code.find("out[15] = v15 ^ cv[7]").unwrap() <
+      code.find("out[7] = v7 ^ v15").unwrap(),
+  )
+}

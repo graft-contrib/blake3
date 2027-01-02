@@ -1,0 +1,54 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/blake3"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn combine_parent_cv(Hash, Hash, key? : Hash, is_keyed? : Bool, is_derive_material? : Bool, is_root? : Bool) -> Hash
+
+pub fn derive_key(String, BytesView) -> Hash
+
+pub fn derive_key_context(String) -> Hash
+
+pub fn hash(BytesView) -> Hash
+
+pub fn hash_chunk_subtree(BytesView, UInt64, key? : Hash, is_keyed? : Bool, is_derive_material? : Bool) -> Hash
+
+pub fn hash_hex(BytesView) -> String
+
+pub fn keyed_hash(BytesView, BytesView) -> Hash raise Blake3Error
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub suberror Blake3Error {
+  InvalidKeyLength(Int32)
+}
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+type Hash
+pub fn Hash::ct_eq(Self, Self) -> Bool
+pub fn Hash::from_bytes(BytesView) -> Self raise Blake3Error
+pub fn Hash::to_bytes(Self) -> Bytes
+pub fn Hash::to_hex(Self) -> String
+pub impl Show for Hash
+
+type Hasher
+pub fn Hasher::finalize(Self) -> Hash
+pub fn Hasher::finalize_xof(Self) -> OutputReader
+pub fn Hasher::new() -> Self
+pub fn Hasher::new_derive_key(String) -> Self
+pub fn Hasher::new_keyed(BytesView) -> Self raise Blake3Error
+pub fn Hasher::reset(Self) -> Unit
+pub fn Hasher::update(Self, BytesView) -> Unit
+pub fn Hasher::update_array(Self, Array[Byte], Int32, Int32) -> Unit
+
+type OutputReader
+pub fn OutputReader::fill(Self, FixedArray[Byte], Int32, Int32) -> Unit
+pub fn OutputReader::seek(Self, UInt64) -> Unit
+
+// Type aliases
+
+// Traits

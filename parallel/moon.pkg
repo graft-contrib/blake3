@@ -1,0 +1,8 @@
+import {
+  "graft-contrib/blake3",
+  "graft-contrib/braid",
+}
+
+pkgtype(kind: "library")
+
+supported_targets = "native"

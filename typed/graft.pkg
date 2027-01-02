@@ -1,0 +1,7 @@
+// Graft-only type-level API (const N, Label, NamedTuple, FromStruct, #graft.monomorph).
+mbt_compat = "off"
+
+uses {
+  "graft-contrib/blake3",
+  "graft-lang/std/tuple",
+}

@@ -1,0 +1,336 @@
+///|
+#derive(Eq, Debug)
+pub(all) struct AuditRecord {
+  id : UInt64
+  actor : String
+  action : String
+  ok : Bool
+  tags : Array[String]
+  note : String?
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct RenamedRecord {
+  id : UInt64
+  user : String
+  action : String
+  ok : Bool
+  tags : Array[String]
+  note : String?
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct TuplePair(String, String)
+
+///|
+#derive(Eq, Debug)
+pub(all) struct Inner1(String)
+
+///|
+impl Blake3Hash for Inner1 with fn hash_into(self, h) {
+  hash_struct_into(h, self)
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct Inner2(String, String)
+
+///|
+impl Blake3Hash for Inner2 with fn hash_into(self, h) {
+  hash_struct_into(h, self)
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct OuterX(Inner2)
+
+///|
+#derive(Eq, Debug)
+pub(all) struct OuterY(String, Inner1)
+
+///|
+#derive(Eq, Debug)
+pub(all) struct LeafRec {
+  b : String
+}
+
+///|
+impl Blake3Hash for LeafRec with fn hash_into(self, h) {
+  hash_struct_into(h, self)
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct PairRec {
+  a : String
+  b : String
+}
+
+///|
+impl Blake3Hash for PairRec with fn hash_into(self, h) {
+  hash_struct_into(h, self)
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct NestedRecA {
+  inner : PairRec
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct NestedRecB {
+  inner : LeafRec
+  b : String
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct NestedRecC {
+  a : String
+  inner : LeafRec
+}
+
+///|
+test "blake3/typed: const N fixed-length XOF Digest[N], seek parity, and truncation" {
+  let buf = Bytes::makei(102400, fn(i) { (i % 251).to_byte() })
+
+  // Compile-time const_int length reflection
+  assert_eq(digest_len[16](), 16)
+  assert_eq(digest_len[32](), 32)
+  assert_eq(digest_len[64](), 64)
+
+  // Digest[32] matches official BLAKE3 vector bit-for-bit and converts to @blake3.Hash
+  let d32 : Digest[32] = hash_xof[32](buf[:])
+  assert_eq(d32.length(), 32)
+  assert_eq(
+    d32.to_hex(),
+    "bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085",
+  )
+  assert_true(d32.to_hash().ct_eq(@blake3.hash(buf[:])))
+  assert_true(digest_from_hash(@blake3.hash(buf[:])).ct_eq(d32))
+
+  // Digest[64] XOF prefix matches Digest[32] after compile-time checked truncation
+  let d64 : Digest[64] = hash_xof[64](buf[:])
+  assert_eq(d64.length(), 64)
+  let trunc32 : Digest[32] = truncate_digest[64, 32](d64)
+  assert_true(trunc32.ct_eq(d32))
+  let trunc16 : Digest[16] = truncate_digest[64, 16](d64)
+  assert_eq(trunc16.length(), 16)
+  assert_eq(
+    trunc16.to_hex(),
+    d32.to_hex().clamped_view(start=0, end=32).to_owned(),
+  )
+
+  // XOF seek matches official BLAKE3 seek vector (offset 77, 64 bytes)
+  let hs = @blake3.Hasher::new()
+  hs.update(buf[:])
+  let xof = hs.finalize_xof()
+  xof.seek(77UL)
+  let sought : Digest[64] = xof_read[64](xof)
+  assert_eq(
+    sought.to_hex(),
+    "57f35585a52e1ac70f69131c23d611ce11ee4ab1ec2c009012d236648e77be9295dd0426f29b764d65de58eb7d01dd42248204f45f8eac5f433c11e13003929d",
+  )
+
+  // Keyed & derive-key XOF match official vectors
+  let key : Bytes = b"whats the Elvish word for friend"
+  let ctx = "BLAKE3 2019-12-27 16:29:52 test vectors context"
+  let kd : Digest[32] = keyed_xof[32](key[:], buf[:64])
+  assert_eq(
+    kd.to_hex(),
+    "ba8ced36f327700d213f120b1a207a3b8c04330528586f414d09f2f7d9ccb7e6",
+  )
+  let dd : Digest[32] = derive_key_xof[32](ctx, buf[:64])
+  assert_eq(
+    dd.to_hex(),
+    "a5c4a7053fa86b64746d4bb688d06ad1f02a18fce9afd3e818fefaa7126bf73e",
+  )
+
+  // Checked digest_from_bytes validation
+  let rt : Digest[16] = digest_from_bytes[16](trunc16.to_bytes()[:])
+  assert_true(rt.ct_eq(trunc16))
+  let mut bad_len = false
+  let _ = digest_from_bytes[16](b"short" [:]) catch {
+    InvalidDigestLength(expected=16, actual=5) => {
+      bad_len = true
+      trunc16
+    }
+    _ => trunc16
+  }
+  assert_true(bad_len)
+}
+
+///|
+test "blake3/typed: Label-parameterized KeyedHasher[Domain] and DomainDigest[Domain, N]" {
+  assert_eq(
+    domain_context["BLAKE3 2019-12-27 16:29:52 test vectors context"](),
+    "BLAKE3 2019-12-27 16:29:52 test vectors context",
+  )
+
+  // Matches official BLAKE3 derive-key test vector bit-for-bit
+  let buf = Bytes::makei(65, fn(i) { (i % 251).to_byte() })
+  let kh : KeyedHasher["BLAKE3 2019-12-27 16:29:52 test vectors context"] = new_keyed_hasher["BLAKE3 2019-12-27 16:29:52 test vectors context"]()
+  kh.update(buf[:32])
+  kh.update(buf[32:65])
+  let streamed : DomainDigest["BLAKE3 2019-12-27 16:29:52 test vectors context", 32] = kh.finalize()
+  assert_eq(
+    streamed.to_hex(),
+    "51fd05c3c1cfbc8ed67d139ad76f5cf8236cd2acd26627a30c104dfd9d3ff8a8",
+  )
+
+  let oneshot = domain_hash["BLAKE3 2019-12-27 16:29:52 test vectors context"](
+    buf[:],
+  )
+  assert_true(streamed.ct_eq(oneshot))
+
+  // Distinct domains produce completely distinct digests for identical input
+  let auth_d : DomainDigest["acme.auth.token.v1", 48] = domain_hash_xof["acme.auth.token.v1", 48](
+    b"payload" [:],
+  )
+  let sess_d : DomainDigest["acme.session.key.v1", 48] = domain_hash_xof["acme.session.key.v1", 48](
+    b"payload" [:],
+  )
+  assert_eq(auth_d.length(), 48)
+  assert_eq(sess_d.length(), 48)
+  assert_true(auth_d.to_bytes() != sess_d.to_bytes())
+
+  // Streaming XOF finalizer matches one-shot domain_hash_xof
+  let h_auth = new_keyed_hasher["acme.auth.token.v1"]()
+  h_auth.update(b"pay" [:])
+  h_auth.update(b"load" [:])
+  let auth_streamed : DomainDigest["acme.auth.token.v1", 48] = finalize_domain_xof["acme.auth.token.v1", 48](
+    h_auth,
+  )
+  assert_true(auth_streamed.ct_eq(auth_d))
+  h_auth.reset()
+  h_auth.update(b"payload" [:])
+  assert_true(
+    finalize_domain_xof["acme.auth.token.v1", 48](h_auth).ct_eq(auth_d),
+  )
+}
+
+///|
+test "blake3/typed: zero-boilerplate structural FromStruct + All[R, Blake3Hash] hashing" {
+  let rec : AuditRecord = {
+    id: 42UL,
+    actor: "ada",
+    action: "deploy",
+    ok: true,
+    tags: ["prod", "eu-west"],
+    note: Some("release-1"),
+  }
+  let row = #(
+    id = 42UL,
+    actor = "ada",
+    action = "deploy",
+    ok = true,
+    tags = ["prod", "eu-west"],
+    note = Some("release-1"),
+  )
+
+  // Struct and equivalent NamedTuple produce identical canonical digests
+  let h_struct = hash_struct(rec)
+  let h_row = hash_row(row)
+  assert_true(h_struct.ct_eq(h_row))
+
+  // Ambient `using (h : @blake3.Hasher)` produces identical digest
+  let streaming = @blake3.Hasher::new()
+  given h : @blake3.Hasher = streaming
+  hash_struct_with(rec)
+  assert_true(streaming.finalize().ct_eq(h_struct))
+
+  // Field-name domain separation: renaming `actor` -> `user` changes the hash
+  let renamed : RenamedRecord = {
+    id: 42UL,
+    user: "ada",
+    action: "deploy",
+    ok: true,
+    tags: ["prod", "eu-west"],
+    note: Some("release-1"),
+  }
+  assert_true(!hash_struct(renamed).ct_eq(h_struct))
+
+  // Canonical length-framing prevents concatenation collisions ("ab"+"c" != "a"+"bc")
+  let p1 = TuplePair("ab", "c")
+  let p2 = TuplePair("a", "bc")
+  assert_true(!hash_struct(p1).ct_eq(hash_struct(p2)))
+
+  // Option framing: None != Some("")
+  let r_none = #(note = (None : String?))
+  let r_empty = #(note = Some(""))
+  assert_true(!hash_row(r_none).ct_eq(hash_row(r_empty)))
+
+  // Structural XOF + Domain-separated structural hashing
+  let sxof : Digest[48] = hash_struct_xof[48, AuditRecord](rec)
+  assert_eq(sxof.length(), 48)
+  assert_true(truncate_digest[48, 32](sxof).to_hash().ct_eq(h_struct))
+
+  let d1 : DomainDigest["audit.v1", 32] = hash_struct_domain["audit.v1", AuditRecord](
+    rec,
+  )
+  let d2 : DomainDigest["audit.v2", 32] = hash_struct_domain["audit.v2", AuditRecord](
+    rec,
+  )
+  assert_true(d1.to_bytes() != d2.to_bytes())
+
+  let d1_xof : DomainDigest["audit.v1", 64] = hash_struct_domain_xof["audit.v1", 64, AuditRecord](
+    rec,
+  )
+  assert_eq(d1_xof.length(), 64)
+  assert_eq(
+    d1_xof.to_hex().clamped_view(start=0, end=64).to_owned(),
+    d1.to_hex(),
+  )
+}
+
+///|
+test "blake3/typed: balanced Dyck framing prevents nested tuple, tuple-struct, and record collisions" {
+  // Nested tuple-structs: OuterX(Inner2("a", "b")) vs OuterY("a", Inner1("b"))
+  let ox = hash_struct(OuterX(Inner2("a", "b")))
+  let oy = hash_struct(OuterY("a", Inner1("b")))
+  assert_true(!ox.ct_eq(oy))
+
+  // Nested positional tuples: (1, (2, 3)) vs ((1, 2, 3),) vs ((1, 2), 3) vs (1, 2, 3)
+  let t_right = hash_tuple((1, (2, 3)))
+  let t_wrap = hash_tuple(((1, 2, 3),))
+  let t_left = hash_tuple(((1, 2), 3))
+  let t_flat = hash_tuple((1, 2, 3))
+  assert_true(!t_right.ct_eq(t_wrap))
+  assert_true(!t_right.ct_eq(t_left))
+  assert_true(!t_right.ct_eq(t_flat))
+  assert_true(!t_wrap.ct_eq(t_left))
+  assert_true(!t_wrap.ct_eq(t_flat))
+  assert_true(!t_left.ct_eq(t_flat))
+
+  // Empty NamedTuple (#(): 0x51 0x52) vs empty Tuple ((): 0x53 0x54)
+  assert_true(!hash_row(#()).ct_eq(hash_tuple(())))
+
+  // Nested record-structs with shared field labels never collide across nesting shapes
+  let nr_a = hash_struct(NestedRecA::{ inner: { a: "x", b: "y", }, })
+  let nr_b = hash_struct(NestedRecB::{ inner: { b: "x", }, b: "y", })
+  let nr_c = hash_struct(NestedRecC::{ a: "x", inner: { b: "y", }, })
+  let flat_r = hash_row(#(a = "x", b = "y"))
+  assert_true(!nr_a.ct_eq(nr_b))
+  assert_true(!nr_a.ct_eq(nr_c))
+  assert_true(!nr_b.ct_eq(nr_c))
+  assert_true(!nr_a.ct_eq(flat_r))
+  assert_true(!nr_c.ct_eq(flat_r))
+
+  // Wire-level Dyck tag check: rows are 0x51 ... 0x52, tuples are 0x53 ... 0x54
+  let manual_row = @blake3.Hasher::new()
+  write_u8(manual_row, b'\x51')
+  write_field_label(manual_row, "k")
+  hash_value_into(manual_row, "v")
+  write_u8(manual_row, b'\x52')
+  assert_true(hash_row(#(k = "v")).ct_eq(manual_row.finalize()))
+
+  let manual_tup = @blake3.Hasher::new()
+  write_u8(manual_tup, b'\x53')
+  hash_value_into(manual_tup, "a")
+  hash_value_into(manual_tup, "b")
+  write_u8(manual_tup, b'\x54')
+  assert_true(hash_tuple(("a", "b")).ct_eq(manual_tup.finalize()))
+}

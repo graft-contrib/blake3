@@ -1,0 +1,121 @@
+///|
+type CompressEnv = #(
+  cv : FixedArray[UInt32],
+  bw : FixedArray[UInt32],
+  hw_out : FixedArray[UInt32],
+  unrolled_out : FixedArray[UInt32],
+  unrolled_cv : FixedArray[UInt32],
+)
+
+///|
+type CompressCase = #(flags : UInt32, counter : UInt64, block_len : Int32)
+
+///|
+type UnrolledVector = #(len : Int32, expected_hex : String)
+
+///|
+fn check_compress_case(c : CompressCase) using (
+  env : CompressEnv,
+) -> Unit raise {
+  let #(cv~, bw~, hw_out~, unrolled_out~, unrolled_cv~) = env
+  let #(flags~, counter~, block_len~) = c
+  hw_blake3_compress(cv, bw, counter, block_len, flags, hw_out)
+  compress_unrolled(cv, bw, counter, block_len, flags, unrolled_out)
+  compress_cv_unrolled(cv, bw, counter, block_len, flags, unrolled_cv)
+  for i in 0..<BLAKE3_BLOCK_WORDS {
+    assert_eq(unrolled_out[i], hw_out[i])
+  }
+  for i in 0..<BLAKE3_CV_WORDS {
+    assert_eq(unrolled_cv[i], hw_out[i])
+  }
+}
+
+///|
+fn check_unrolled_vector(v : UnrolledVector) -> Unit raise {
+  let #(len~, expected_hex~) = v
+  let block = FixedArray::makei(
+    BLAKE3_BLOCK_LEN,
+    fn(i) {
+      if i < len {
+        (i % 251).to_byte()
+      } else {
+        b'\x00'
+      }
+    },
+  )
+  let bw = FixedArray::make(BLAKE3_BLOCK_WORDS, 0U)
+  words_from_block(block, bw)
+  let out = FixedArray::make(BLAKE3_BLOCK_WORDS, 0U)
+  compress_unrolled(
+    iv_words(),
+    bw,
+    0UL,
+    len,
+    BLAKE3_CHUNK_START | BLAKE3_CHUNK_END | BLAKE3_ROOT,
+    out,
+  )
+  let h : Hash = { bytes: words_to_bytes(copy_words8(out)), }
+  assert_eq(h.to_hex(), expected_hex)
+}
+
+///|
+test "compile-time unrolled 7-round compression matches hardware kernel bit-for-bit" {
+  let cv = iv_words()
+  let bw = FixedArray::makei(
+    BLAKE3_BLOCK_WORDS,
+    fn(i) { (i.reinterpret_as_uint() * 0x9E3779B9U) ^ 0xA5A55A5AU },
+  )
+  let hw_out = FixedArray::make(BLAKE3_BLOCK_WORDS, 0U)
+  let unrolled_out = FixedArray::make(BLAKE3_BLOCK_WORDS, 0U)
+  let unrolled_cv = FixedArray::make(BLAKE3_CV_WORDS, 0U)
+  given env : CompressEnv = #(cv~, bw~, hw_out~, unrolled_out~, unrolled_cv~)
+
+  let flag_cases : Array[UInt32] = [
+    BLAKE3_CHUNK_START | BLAKE3_CHUNK_END | BLAKE3_ROOT,
+    BLAKE3_CHUNK_START,
+    BLAKE3_CHUNK_END,
+    BLAKE3_PARENT,
+    BLAKE3_KEYED_HASH | BLAKE3_CHUNK_START | BLAKE3_CHUNK_END | BLAKE3_ROOT,
+    BLAKE3_DERIVE_KEY_CONTEXT | BLAKE3_CHUNK_START | BLAKE3_CHUNK_END |
+      BLAKE3_ROOT,
+    BLAKE3_DERIVE_KEY_MATERIAL | BLAKE3_PARENT | BLAKE3_ROOT,
+  ]
+  let counters : Array[UInt64] = [0UL, 1UL, 77UL, 0x0000_0001_0000_0005UL]
+  let lens : Array[Int32] = [0, 1, 31, 63, 64]
+  for flags in flag_cases {
+    for counter in counters {
+      for block_len in lens {
+        check_compress_case(#(flags~, counter~, block_len~))
+      }
+    }
+  }
+
+  // Aliasing safety: calling compress_unrolled when `out` aliases `cv`
+  let aliased = FixedArray::make(BLAKE3_BLOCK_WORDS, 0U)
+  for i in 0..<BLAKE3_CV_WORDS {
+    aliased[i] = cv[i]
+  }
+  let flags = BLAKE3_CHUNK_START | BLAKE3_CHUNK_END | BLAKE3_ROOT
+  hw_blake3_compress(cv, bw, 77UL, 64, flags, hw_out)
+  compress_unrolled(aliased, bw, 77UL, 64, flags, aliased)
+  for i in 0..<BLAKE3_BLOCK_WORDS {
+    assert_eq(aliased[i], hw_out[i])
+  }
+}
+
+///|
+test "compile-time unrolled compression matches official empty and 64-byte BLAKE3 vectors" {
+  let vectors : Array[UnrolledVector] = [
+    #(
+      len = 0,
+      expected_hex = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+    ),
+    #(
+      len = 64,
+      expected_hex = "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98",
+    ),
+  ]
+  for vec in vectors {
+    check_unrolled_vector(vec)
+  }
+}

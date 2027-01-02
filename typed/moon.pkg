@@ -1,0 +1,8 @@
+import {
+  "graft-contrib/blake3",
+  "moonbitlang/core/encoding/utf8",
+}
+
+pkgtype(kind: "library")
+
+supported_targets = "all"

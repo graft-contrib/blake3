@@ -1,0 +1,97 @@
+///|
+type XofSeekSpec = #(offset : UInt64, len : Int32, expected_hex : String)
+
+///|
+type StreamStepSpec = #(
+  total : Int32,
+  mul : Int32,
+  add : Int32,
+  modulus : Int32,
+)
+
+///|
+fn wb_bytes_to_hex(b : FixedArray[Byte], len : Int32) -> String {
+  let hex = "0123456789abcdef"
+  let sb = StringBuilder()
+  for i in 0..<len {
+    let v = b[i].to_int()
+    sb.write_char(hex[(v >> 4) & 0xF].to_int().unsafe_to_char())
+    sb.write_char(hex[v & 0xF].to_int().unsafe_to_char())
+  }
+  sb.to_string()
+}
+
+///|
+fn check_xof_seek(spec : XofSeekSpec) using (buf : Bytes) -> Unit raise {
+  let #(offset~, len~, expected_hex~) = spec
+  let hs = Hasher::new()
+  hs.update(buf[:])
+  let xof = hs.finalize_xof()
+  xof.seek(offset)
+  let xout = FixedArray::make(len, b'\x00')
+  xof.fill(xout, 0, len)
+  assert_eq(wb_bytes_to_hex(xout, len), expected_hex)
+}
+
+///|
+fn check_stream_parity(spec : StreamStepSpec) using (
+  buf : Bytes,
+) -> Unit raise {
+  let #(total~, mul~, add~, modulus~) = spec
+  let inc = Hasher::new()
+  let mut pos = 0
+  let mut step = 1
+  while pos < total {
+    let end = if pos + step < total { pos + step } else { total }
+    inc.update(buf[pos:end])
+    pos = end
+    step = (step * mul + add) % modulus + 1
+  }
+  assert_eq(inc.finalize(), hash(buf[:total]))
+  inc.reset()
+  inc.update(buf[:65])
+  assert_eq(inc.finalize(), hash(buf[:65]))
+}
+
+///|
+test "blake3 streaming, XOF seek, reset, ct_eq, and error handling" {
+  given buf : Bytes = Bytes::makei(102400, fn(i) { (i % 251).to_byte() })
+
+  let xof_specs : Array[XofSeekSpec] = [
+    #(
+      offset = 0UL,
+      len = 32,
+      expected_hex = "bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085",
+    ),
+    #(
+      offset = 77UL,
+      len = 64,
+      expected_hex = "57f35585a52e1ac70f69131c23d611ce11ee4ab1ec2c009012d236648e77be9295dd0426f29b764d65de58eb7d01dd42248204f45f8eac5f433c11e13003929d",
+    ),
+  ]
+  for spec in xof_specs {
+    check_xof_seek(spec)
+  }
+
+  let stream_specs : Array[StreamStepSpec] = [
+    #(total = 16385, mul = 11, add = 5, modulus = 511),
+    #(total = 4097, mul = 7, add = 3, modulus = 127),
+  ]
+  for spec in stream_specs {
+    check_stream_parity(spec)
+  }
+
+  let h0 = hash(b"" [:])
+  let h1 = hash(b"x" [:])
+  assert_true(h0.ct_eq(h0))
+  assert_true(!h0.ct_eq(h1))
+  let mut bad_key = false
+  let _ = keyed_hash(b"short" [:], b"" [:]) catch {
+    InvalidKeyLength(5) => {
+      bad_key = true
+      h0
+    }
+    _ => h0
+  }
+  assert_true(bad_key)
+}

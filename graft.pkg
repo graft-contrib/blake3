@@ -1,0 +1,5 @@
+mbt_compat = "strict"
+
+uses {
+  "graft-contrib/blake3/internal/macros" @blake3_gen,
+}

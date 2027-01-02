@@ -1,0 +1,486 @@
+///|
+/// Errors returned by `graft-contrib/blake3`.
+#derive(Eq, Debug)
+pub suberror Blake3Error {
+  InvalidKeyLength(Int32)
+}
+
+///|
+/// 32-byte BLAKE3 digest.
+#derive(Eq, Debug)
+struct Hash {
+  bytes : Bytes
+}
+
+///|
+/// Constructs a `Hash` from exactly 32 bytes.
+pub fn Hash::from_bytes(bytes : BytesView) -> Hash raise Blake3Error {
+  if bytes.length() != BLAKE3_OUT_LEN {
+    raise InvalidKeyLength(bytes.length())
+  }
+  { bytes: bytes.to_owned(), }
+}
+
+///|
+/// Returns the raw 32-byte digest.
+pub fn Hash::to_bytes(self : Hash) -> Bytes {
+  self.bytes
+}
+
+///|
+/// Returns the lowercase 64-character hexadecimal digest.
+pub fn Hash::to_hex(self : Hash) -> String {
+  let hex = "0123456789abcdef"
+  let sb = StringBuilder()
+  for i in 0..<BLAKE3_OUT_LEN {
+    let b = self.bytes[i].to_int()
+    sb.write_char(hex[(b >> 4) & 0xF].to_int().unsafe_to_char())
+    sb.write_char(hex[b & 0xF].to_int().unsafe_to_char())
+  }
+  sb.to_string()
+}
+
+///|
+/// Constant-time equality comparison for MAC verification.
+pub fn Hash::ct_eq(self : Hash, other : Hash) -> Bool {
+  let mut diff = 0
+  for i in 0..<BLAKE3_OUT_LEN {
+    diff = diff | (self.bytes[i].to_int() ^ other.bytes[i].to_int())
+  }
+  diff == 0
+}
+
+///|
+pub impl Show for Hash with fn output(self, logger) {
+  logger.write_string(self.to_hex())
+}
+
+///|
+/// Arbitrary-length, seekable BLAKE3 XOF output reader.
+struct OutputReader {
+  out : BlockOutput
+  mut pos : UInt64
+  buf : FixedArray[Byte]
+  mut buf_block : UInt64
+  mut has_buf : Bool
+}
+
+///|
+/// Seeks the XOF stream to byte offset `offset`.
+pub fn OutputReader::seek(self : OutputReader, offset : UInt64) -> Unit {
+  self.pos = offset
+}
+
+///|
+fn OutputReader::ensure_block(self : OutputReader, block_idx : UInt64) -> Unit {
+  if self.has_buf && self.buf_block == block_idx {
+    return
+  }
+  let words = FixedArray::make(BLAKE3_BLOCK_WORDS, 0U)
+  given out : BlockOutput = self.out
+  compress_root_block(block_idx, words)
+  for i in 0..<BLAKE3_BLOCK_WORDS {
+    write_le_u32_fixed(self.buf, i * 4, words[i])
+  }
+  self.buf_block = block_idx
+  self.has_buf = true
+}
+
+///|
+/// Fills `dst[off .. off + len)` with the next `len` bytes from the XOF stream.
+pub fn OutputReader::fill(
+  self : OutputReader,
+  dst : FixedArray[Byte],
+  off : Int32,
+  len : Int32,
+) -> Unit {
+  if len <= 0 {
+    return
+  }
+  let mut written = 0
+  while written < len {
+    let block_idx = self.pos / 64UL
+    let in_block = (self.pos % 64UL).to_int()
+    self.ensure_block(block_idx)
+    let avail = 64 - in_block
+    let rem = len - written
+    let take = if avail < rem { avail } else { rem }
+    for i in 0..<take {
+      dst[off + written + i] = self.buf[in_block + i]
+    }
+    self.pos += take.to_uint64()
+    written += take
+  }
+}
+
+///|
+priv struct ChunkState {
+  cv : FixedArray[UInt32]
+  mut counter : UInt64
+  block : FixedArray[Byte]
+  mut block_len : Int32
+  mut blocks_compressed : Int32
+  flags : UInt32
+}
+
+///|
+fn ChunkState::new(counter : UInt64) using (ctx : DomainCtx) -> ChunkState {
+  let #(key_words~, flags~) = ctx
+  {
+    cv: copy_words8(key_words),
+    counter,
+    block: FixedArray::make(BLAKE3_BLOCK_LEN, b'\x00'),
+    block_len: 0,
+    blocks_compressed: 0,
+    flags,
+  }
+}
+
+///|
+fn ChunkState::length(self : ChunkState) -> Int32 {
+  self.blocks_compressed * BLAKE3_BLOCK_LEN + self.block_len
+}
+
+///|
+fn ChunkState::start_flag(self : ChunkState) -> UInt32 {
+  if self.blocks_compressed == 0 {
+    BLAKE3_CHUNK_START
+  } else {
+    0U
+  }
+}
+
+///|
+fn ChunkState::update(self : ChunkState, data : BytesView) -> Unit {
+  let mut pos = 0
+  let total = data.length()
+  while pos < total {
+    if self.block_len == BLAKE3_BLOCK_LEN {
+      let bw = FixedArray::make(BLAKE3_BLOCK_WORDS, 0U)
+      words_from_block(self.block, bw)
+      let next_cv = FixedArray::make(BLAKE3_CV_WORDS, 0U)
+      let desc : CvDesc = #(
+        cv = self.cv,
+        block_len = BLAKE3_BLOCK_LEN,
+        flags = self.flags | self.start_flag(),
+      )
+      compress_cv_desc(desc, bw, self.counter, next_cv)
+      for i in 0..<BLAKE3_CV_WORDS {
+        self.cv[i] = next_cv[i]
+      }
+      self.blocks_compressed += 1
+      self.block_len = 0
+      for i in 0..<BLAKE3_BLOCK_LEN {
+        self.block[i] = b'\x00'
+      }
+    }
+    let want = BLAKE3_BLOCK_LEN - self.block_len
+    let rem = total - pos
+    let take = if want < rem { want } else { rem }
+    for i in 0..<take {
+      self.block[self.block_len + i] = data[pos + i]
+    }
+    self.block_len += take
+    pos += take
+  }
+}
+
+///|
+fn ChunkState::output(self : ChunkState) -> BlockOutput {
+  let bw = FixedArray::make(BLAKE3_BLOCK_WORDS, 0U)
+  words_from_block(self.block, bw)
+  #(
+    input_cv = copy_words8(self.cv),
+    block_words = bw,
+    counter = self.counter,
+    block_len = self.block_len,
+    flags = self.flags | self.start_flag() | BLAKE3_CHUNK_END,
+  )
+}
+
+///|
+/// Incremental BLAKE3 hasher supporting standard hashing, keyed MAC, and KDF.
+/// Zero module-level `let` heap globals; safe to use inside `braid` workers.
+struct Hasher {
+  mut chunk : ChunkState
+  key_words : FixedArray[UInt32]
+  cv_stack : FixedArray[UInt32]
+  mut cv_stack_len : Int32
+  flags : UInt32
+}
+
+///|
+fn Hasher::domain_ctx(self : Hasher) -> DomainCtx {
+  #(key_words = self.key_words, flags = self.flags)
+}
+
+///|
+fn Hasher::from_mode(
+  key_words : FixedArray[UInt32],
+  mode : HashMode,
+  start_chunk : UInt64,
+) -> Hasher {
+  let flags = mode.flags()
+  given ctx : DomainCtx = #(key_words~, flags~)
+  {
+    chunk: ChunkState::new(start_chunk),
+    key_words: copy_words8(key_words),
+    cv_stack: FixedArray::make(54 * BLAKE3_CV_WORDS, 0U),
+    cv_stack_len: 0,
+    flags,
+  }
+}
+
+///|
+/// Creates a standard BLAKE3 `Hasher`.
+pub fn Hasher::new() -> Hasher {
+  Hasher::from_mode(iv_words(), .Standard, 0UL)
+}
+
+///|
+/// Creates a keyed BLAKE3 MAC `Hasher` (requires an exact 32-byte `key`).
+pub fn Hasher::new_keyed(key : BytesView) -> Hasher raise Blake3Error {
+  if key.length() != BLAKE3_KEY_LEN {
+    raise InvalidKeyLength(key.length())
+  }
+  Hasher::from_mode(key_words_from_bytes(key), .Keyed, 0UL)
+}
+
+///|
+/// Computes the BLAKE3 key-derivation context key for `context`.
+pub fn derive_key_context(context : String) -> Hash {
+  let h = Hasher::from_mode(iv_words(), .DeriveContext, 0UL)
+  let ctx_bytes = @utf8.encode(context[:])
+  h.update(ctx_bytes[:])
+  h.finalize()
+}
+
+///|
+/// Creates a BLAKE3 KDF `Hasher` for the given context string.
+pub fn Hasher::new_derive_key(context : String) -> Hasher {
+  let ctx_key = derive_key_context(context)
+  let kw = key_words_from_bytes(ctx_key.bytes[:])
+  Hasher::from_mode(kw, .DeriveMaterial, 0UL)
+}
+
+///|
+/// Resets the hasher back to its initial state (preserving key and mode).
+pub fn Hasher::reset(self : Hasher) -> Unit {
+  given ctx : DomainCtx = self.domain_ctx()
+  self.chunk = ChunkState::new(0UL)
+  self.cv_stack_len = 0
+}
+
+///|
+fn Hasher::push_cv(self : Hasher, cv : FixedArray[UInt32]) -> Unit {
+  let base = self.cv_stack_len * BLAKE3_CV_WORDS
+  for i in 0..<BLAKE3_CV_WORDS {
+    self.cv_stack[base + i] = cv[i]
+  }
+  self.cv_stack_len += 1
+}
+
+///|
+fn Hasher::pop_cv(self : Hasher) -> FixedArray[UInt32] {
+  self.cv_stack_len -= 1
+  let base = self.cv_stack_len * BLAKE3_CV_WORDS
+  FixedArray::makei(BLAKE3_CV_WORDS, fn(i) { self.cv_stack[base + i] })
+}
+
+///|
+fn Hasher::add_chunk_cv(
+  self : Hasher,
+  new_cv : FixedArray[UInt32],
+  total_chunks : UInt64,
+) using (ctx : DomainCtx) -> Unit {
+  let mut cur = new_cv
+  let mut tc = total_chunks
+  while (tc & 1UL) == 0UL {
+    let left = self.pop_cv()
+    cur = parent_cv_ctx(left, cur)
+    tc = tc >> 1
+  }
+  self.push_cv(cur)
+}
+
+///|
+/// Feeds `data` into the hasher using 4-way NEON batching when aligned chunks are available.
+pub fn Hasher::update(self : Hasher, data : BytesView) -> Unit {
+  given ctx : DomainCtx = self.domain_ctx()
+  let mut pos = 0
+  let total = data.length()
+  while pos < total {
+    if self.chunk.length() == BLAKE3_CHUNK_LEN {
+      let chunk_cv = output_chaining_value(self.chunk.output())
+      let total_chunks = self.chunk.counter + 1UL
+      self.add_chunk_cv(chunk_cv, total_chunks)
+      self.chunk = ChunkState::new(total_chunks)
+    }
+    if self.chunk.length() == 0 && total - pos > 4 * BLAKE3_CHUNK_LEN {
+      let batch_cvs = FixedArray::make(32, 0U)
+      hw_blake3_hash4(
+        self.key_words,
+        self.chunk.counter,
+        data,
+        pos,
+        self.flags,
+        batch_cvs,
+      )
+      for lane in 0..<4 {
+        let cv = FixedArray::makei(
+          BLAKE3_CV_WORDS,
+          fn(i) { batch_cvs[lane * BLAKE3_CV_WORDS + i] },
+        )
+        let tc = self.chunk.counter + 1UL
+        self.add_chunk_cv(cv, tc)
+        self.chunk.counter = tc
+      }
+      pos += 4 * BLAKE3_CHUNK_LEN
+      continue
+    }
+    if self.chunk.length() == 0 && total - pos > BLAKE3_CHUNK_LEN {
+      let cv = FixedArray::make(BLAKE3_CV_WORDS, 0U)
+      hash_single_full_chunk(self.chunk.counter, data, pos, cv)
+      let tc = self.chunk.counter + 1UL
+      self.add_chunk_cv(cv, tc)
+      self.chunk.counter = tc
+      pos += BLAKE3_CHUNK_LEN
+      continue
+    }
+    let want = BLAKE3_CHUNK_LEN - self.chunk.length()
+    let rem = total - pos
+    let take = if want < rem { want } else { rem }
+    self.chunk.update(data[pos:pos + take])
+    pos += take
+  }
+}
+
+///|
+/// Feeds `data[start .. start + len)` into the hasher.
+pub fn Hasher::update_array(
+  self : Hasher,
+  data : Array[Byte],
+  start : Int32,
+  len : Int32,
+) -> Unit {
+  if len <= 0 {
+    return
+  }
+  let tmp = FixedArray::makei(len, fn(i) { data[start + i] })
+  self.update(tmp.unsafe_reinterpret_as_bytes()[:])
+}
+
+///|
+fn Hasher::finalize_output(self : Hasher) -> BlockOutput {
+  given ctx : DomainCtx = self.domain_ctx()
+  let mut output = self.chunk.output()
+  let mut remaining = self.cv_stack_len
+  while remaining > 0 {
+    remaining -= 1
+    let base = remaining * BLAKE3_CV_WORDS
+    let left = FixedArray::makei(
+      BLAKE3_CV_WORDS,
+      fn(i) { self.cv_stack[base + i] },
+    )
+    output = make_parent_output(left, output_chaining_value(output))
+  }
+  output
+}
+
+///|
+/// Finalizes and returns the 32-byte `Hash` without mutating internal state.
+pub fn Hasher::finalize(self : Hasher) -> Hash {
+  given out : BlockOutput = self.finalize_output()
+  let words = FixedArray::make(BLAKE3_BLOCK_WORDS, 0U)
+  compress_root_block(0UL, words)
+  let bytes = FixedArray::make(BLAKE3_OUT_LEN, b'\x00')
+  for i in 0..<BLAKE3_CV_WORDS {
+    write_le_u32_fixed(bytes, i * 4, words[i])
+  }
+  { bytes: bytes.unsafe_reinterpret_as_bytes(), }
+}
+
+///|
+/// Finalizes and returns a seekable `OutputReader` for arbitrary-length XOF output.
+pub fn Hasher::finalize_xof(self : Hasher) -> OutputReader {
+  {
+    out: self.finalize_output(),
+    pos: 0UL,
+    buf: FixedArray::make(BLAKE3_BLOCK_LEN, b'\x00'),
+    buf_block: 0UL,
+    has_buf: false,
+  }
+}
+
+///|
+/// Computes the 32-byte BLAKE3 hash of `data`.
+pub fn hash(data : BytesView) -> Hash {
+  let h = Hasher::new()
+  h.update(data)
+  h.finalize()
+}
+
+///|
+/// Computes the lowercase 64-character hex BLAKE3 hash of `data`.
+pub fn hash_hex(data : BytesView) -> String {
+  hash(data).to_hex()
+}
+
+///|
+/// Computes the keyed 32-byte BLAKE3 MAC of `data` using an exact 32-byte `key`.
+pub fn keyed_hash(key : BytesView, data : BytesView) -> Hash raise Blake3Error {
+  let h = Hasher::new_keyed(key)
+  h.update(data)
+  h.finalize()
+}
+
+///|
+/// Derives a 32-byte key from `context` and `key_material` using BLAKE3 KDF mode.
+pub fn derive_key(context : String, key_material : BytesView) -> Hash {
+  let h = Hasher::new_derive_key(context)
+  h.update(key_material)
+  h.finalize()
+}
+
+///|
+/// Computes the chaining value of a power-of-two chunk subtree without setting `ROOT`.
+/// Used by `graft-contrib/blake3_parallel` for lock-free Merkle tree reduction.
+pub fn hash_chunk_subtree(
+  data : BytesView,
+  start_chunk : UInt64,
+  key? : Hash,
+  is_keyed~ : Bool = false,
+  is_derive_material~ : Bool = false,
+) -> Hash {
+  let kw = match key {
+    Some(k) => key_words_from_bytes(k.bytes[:])
+    None => iv_words()
+  }
+  let mode = mode_from_flags(is_keyed, is_derive_material)
+  let h = Hasher::from_mode(kw, mode, start_chunk)
+  h.update(data)
+  let output = h.finalize_output()
+  { bytes: words_to_bytes(output_chaining_value(output)), }
+}
+
+///|
+/// Combines two child subtree chaining values into a parent CV (or final root when `is_root=true`).
+pub fn combine_parent_cv(
+  left : Hash,
+  right : Hash,
+  key? : Hash,
+  is_keyed~ : Bool = false,
+  is_derive_material~ : Bool = false,
+  is_root~ : Bool = false,
+) -> Hash {
+  let kw = match key {
+    Some(k) => key_words_from_bytes(k.bytes[:])
+    None => iv_words()
+  }
+  let mode = mode_from_flags(is_keyed, is_derive_material)
+  let flags = mode.flags() | (if is_root { BLAKE3_ROOT } else { 0U })
+  given ctx : DomainCtx = #(key_words = kw, flags~)
+  let l = key_words_from_bytes(left.bytes[:])
+  let r = key_words_from_bytes(right.bytes[:])
+  { bytes: words_to_bytes(parent_cv_ctx(l, r)), }
+}

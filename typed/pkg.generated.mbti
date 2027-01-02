@@ -1,0 +1,64 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/blake3/typed"
+
+import {
+  "graft-contrib/blake3",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn[T : Blake3Hash] hash_value_into(@blake3.Hasher, T) -> Unit
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub suberror TypedDigestError {
+  InvalidDigestLength(expected~ : Int32, actual~ : Int32)
+}
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+type Digest[N]
+pub fn[N] Digest::ct_eq(Self[N], Self[N]) -> Bool
+pub fn[N] Digest::length(Self[N]) -> Int32
+pub fn[N] Digest::to_bytes(Self[N]) -> Bytes
+pub fn[N] Digest::to_hex(Self[N]) -> String
+
+#derive(Eq, @debug.Debug)
+type DomainDigest[Domain, N]
+pub fn[Domain, N] DomainDigest::ct_eq(Self[Domain, N], Self[Domain, N]) -> Bool
+pub fn[Domain, N] DomainDigest::length(Self[Domain, N]) -> Int32
+pub fn[Domain, N] DomainDigest::to_bytes(Self[Domain, N]) -> Bytes
+pub fn[Domain, N] DomainDigest::to_hex(Self[Domain, N]) -> String
+
+type KeyedHasher[Domain]
+pub fn[Domain] KeyedHasher::finalize_xof(Self[Domain]) -> @blake3.OutputReader
+pub fn[Domain] KeyedHasher::reset(Self[Domain]) -> Unit
+pub fn[Domain] KeyedHasher::update(Self[Domain], BytesView) -> Unit
+
+// Type aliases
+
+// Traits
+pub(open) trait Blake3Hash {
+  fn hash_into(Self, @blake3.Hasher) -> Unit
+}
+pub impl Blake3Hash for Unit
+pub impl Blake3Hash for Bool
+pub impl Blake3Hash for Byte
+pub impl Blake3Hash for Char
+pub impl Blake3Hash for Int32
+pub impl Blake3Hash for Int16
+pub impl Blake3Hash for Int64
+pub impl Blake3Hash for UInt32
+pub impl Blake3Hash for UInt16
+pub impl Blake3Hash for UInt64
+pub impl Blake3Hash for Float
+pub impl Blake3Hash for Double
+pub impl Blake3Hash for String
+pub impl[T : Blake3Hash] Blake3Hash for T?
+pub impl Blake3Hash for Bytes
+pub impl Blake3Hash for @blake3.Hash
+pub impl[T : Blake3Hash] Blake3Hash for Array[T]
+pub impl[A : Blake3Hash, B : Blake3Hash] Blake3Hash for (A, B)
+pub impl[A : Blake3Hash, B : Blake3Hash, C : Blake3Hash] Blake3Hash for (A, B, C)
+pub impl[A : Blake3Hash, B : Blake3Hash, C : Blake3Hash, D : Blake3Hash] Blake3Hash for (A, B, C, D)
+pub impl Blake3Hash for BytesView

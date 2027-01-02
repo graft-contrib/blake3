@@ -1,0 +1,33 @@
+///|
+type ParallelSuite = #(key : Bytes, ctx : String)
+
+///|
+fn check_parallel_len(len : Int32) using (suite : ParallelSuite) -> Unit raise {
+  let #(key~, ctx~) = suite
+  let data = Bytes::makei(len, fn(i) { (i % 251).to_byte() })
+  assert_eq(@blake3_parallel.hash_parallel(data), @blake3.hash(data[:]))
+  assert_eq(
+    @blake3_parallel.keyed_hash_parallel(key, data),
+    @blake3.keyed_hash(key[:], data[:]),
+  )
+  assert_eq(
+    @blake3_parallel.derive_key_parallel(ctx, data),
+    @blake3.derive_key(ctx, data[:]),
+  )
+}
+
+///|
+test "blake3_parallel matches sequential across subtree boundaries and stress" {
+  given suite : ParallelSuite = #(
+    key = b"whats the Elvish word for friend",
+    ctx = "BLAKE3 2019-12-27 16:29:52 test vectors context",
+  )
+  for len in [0, 1024, 65536, 65537, 131072, 131073, 196608, 196609, 300000] {
+    check_parallel_len(len)
+  }
+  let big = Bytes::makei(1048576, fn(i) { (i * 37 % 251).to_byte() })
+  let exp = @blake3.hash(big[:])
+  for _ in 0..<20 {
+    assert_eq(@blake3_parallel.hash_parallel(big), exp)
+  }
+}

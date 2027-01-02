@@ -1,0 +1,487 @@
+///|
+/// Fixed-length `const N` BLAKE3 XOF digest (`Digest[N]`) and compile-time
+/// domain-separated hashers (`KeyedHasher[Domain]`, `DomainDigest[Domain, N]`).
+
+///|
+/// Errors returned by `graft-contrib/blake3/typed`.
+#derive(Eq, Debug)
+pub suberror TypedDigestError {
+  InvalidDigestLength(expected~ : Int32, actual~ : Int32)
+}
+
+///|
+/// Fixed-length `N`-byte BLAKE3 XOF digest whose length `N` is tracked statically
+/// at the Graft type level (e.g. `Digest[16]`, `Digest[32]`, `Digest[64]`).
+#warnings("-unused_type_variable")
+#derive(Eq, Debug)
+struct Digest[N] {
+  raw : Bytes
+}
+
+///|
+/// Compile-time guard rejecting non-positive `Digest[N]` lengths (`N <= 0`).
+pub type ValidDigest[const N : Int] = match N <= 0 {
+  true => CompileError["blake3/typed: Digest length N must be positive, got ", N]
+  false => Digest[N]
+}
+
+///|
+/// Compile-time guard validating digest truncation (`0 < To <= From`).
+pub type CanTruncate[const From : Int, const To : Int] = match To <= 0 {
+  true => CompileError["blake3/typed: truncated digest length must be positive, got ", To]
+  false => match To > From {
+    true => CompileError["blake3/typed: cannot truncate Digest[", From, "] to larger Digest[", To, "]"]
+    false => Digest[To]
+  }
+}
+
+///|
+/// Compile-time-domain-separated BLAKE3 KDF hasher parameterized by a `Label`
+/// context string (e.g. `KeyedHasher["acme.auth.token.v1"]`).
+#warnings("-unused_type_variable")
+struct KeyedHasher[Domain] {
+  inner : @blake3.Hasher
+}
+
+///|
+/// Fixed-length `N`-byte digest tagged with both its compile-time derivation
+/// `Domain` label and its compile-time length `N`.
+#warnings("-unused_type_variable")
+#derive(Eq, Debug)
+struct DomainDigest[Domain, N] {
+  raw : Bytes
+}
+
+///|
+/// Compile-time guard rejecting empty `Domain` labels on `KeyedHasher[Domain]`.
+pub type ValidDomainHasher[Domain : Label] = match LabelEq[Domain, ""] {
+  true => CompileError["blake3/typed: KeyedHasher Domain label must be non-empty"]
+  false => KeyedHasher[Domain]
+}
+
+///|
+/// Compile-time guard validating both non-empty `Domain` and positive length `N`.
+pub type ValidDomainDigest[Domain : Label, const N : Int] = match LabelEq[Domain, ""] {
+  true => CompileError["blake3/typed: DomainDigest Domain label must be non-empty"]
+  false => match N <= 0 {
+    true => CompileError["blake3/typed: DomainDigest length N must be positive, got ", N]
+    false => DomainDigest[Domain, N]
+  }
+}
+
+///|
+fn bytes_to_hex_str(bytes : Bytes) -> String {
+  let hex = "0123456789abcdef"
+  let sb = StringBuilder()
+  let n = bytes.length()
+  for i in 0..<n {
+    let b = bytes[i].to_int()
+    sb.write_char(hex[(b >> 4) & 0xF].to_int().unsafe_to_char())
+    sb.write_char(hex[b & 0xF].to_int().unsafe_to_char())
+  }
+  sb.to_string()
+}
+
+///|
+fn ct_eq_bytes(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut diff = 0
+  let n = a.length()
+  for i in 0..<n {
+    diff = diff | (a[i].to_int() ^ b[i].to_int())
+  }
+  diff == 0
+}
+
+///|
+#doc(hidden)
+pub fn check_digest_bytes(
+  bytes : BytesView,
+  expected : Int32,
+) -> Bytes raise TypedDigestError {
+  if bytes.length() != expected {
+    raise InvalidDigestLength(expected~, actual=bytes.length())
+  }
+  bytes.to_owned()
+}
+
+///|
+#doc(hidden)
+pub fn read_xof_bytes(reader : @blake3.OutputReader, len : Int32) -> Bytes {
+  let buf = FixedArray::make(len, b'\x00')
+  reader.fill(buf, 0, len)
+  buf.unsafe_reinterpret_as_bytes()
+}
+
+///|
+#doc(hidden)
+pub fn hash_xof_bytes(data : BytesView, len : Int32) -> Bytes {
+  let h = @blake3.Hasher::new()
+  h.update(data)
+  read_xof_bytes(h.finalize_xof(), len)
+}
+
+///|
+#doc(hidden)
+pub fn keyed_xof_bytes(
+  key : BytesView,
+  data : BytesView,
+  len : Int32,
+) -> Bytes raise @blake3.Blake3Error {
+  let h = @blake3.Hasher::new_keyed(key)
+  h.update(data)
+  read_xof_bytes(h.finalize_xof(), len)
+}
+
+///|
+#doc(hidden)
+pub fn derive_key_xof_bytes(
+  context : String,
+  key_material : BytesView,
+  len : Int32,
+) -> Bytes {
+  let h = @blake3.Hasher::new_derive_key(context)
+  h.update(key_material)
+  read_xof_bytes(h.finalize_xof(), len)
+}
+
+///|
+#doc(hidden)
+pub fn domain_hash_bytes(context : String, data : BytesView) -> Bytes {
+  @blake3.derive_key(context, data).to_bytes()
+}
+
+///|
+#doc(hidden)
+pub fn digest_to_hash_bytes(bytes : Bytes) -> @blake3.Hash {
+  @blake3.Hash::from_bytes(bytes[:]) catch {
+    _ => abort("blake3/typed: Digest[32] invariant violated")
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[Domain] finalize_keyed_bytes(h : KeyedHasher[Domain]) -> Bytes {
+  h.inner.finalize().to_bytes()
+}
+
+///|
+#doc(hidden)
+pub fn[N] make_digest(raw : Bytes) -> Digest[N] {
+  { raw, }
+}
+
+///|
+#doc(hidden)
+pub fn[Domain] make_keyed_hasher(
+  inner : @blake3.Hasher,
+) -> KeyedHasher[Domain] {
+  { inner, }
+}
+
+///|
+#doc(hidden)
+pub fn[Domain, N] make_domain_digest(raw : Bytes) -> DomainDigest[Domain, N] {
+  { raw, }
+}
+
+///|
+/// Returns the raw `N`-byte slice of a typed `Digest[N]`.
+pub fn[N] Digest::to_bytes(self : Digest[N]) -> Bytes {
+  self.raw
+}
+
+///|
+/// Returns the byte length `N` of this digest.
+pub fn[N] Digest::length(self : Digest[N]) -> Int32 {
+  self.raw.length()
+}
+
+///|
+/// Returns the lowercase hexadecimal encoding of a `Digest[N]`.
+pub fn[N] Digest::to_hex(self : Digest[N]) -> String {
+  bytes_to_hex_str(self.raw)
+}
+
+///|
+/// Constant-time equality comparison between two digests of the same static length `N`.
+pub fn[N] Digest::ct_eq(self : Digest[N], other : Digest[N]) -> Bool {
+  ct_eq_bytes(self.raw, other.raw)
+}
+
+///|
+/// Lossless conversion of a `Digest[32]` to a standard 32-byte `@blake3.Hash`.
+#graft.monomorph
+pub fn Digest::to_hash(self : Digest[32]) -> @blake3.Hash {
+  digest_to_hash_bytes(self.to_bytes())
+}
+
+///|
+/// Wraps a standard 32-byte `@blake3.Hash` as a statically sized `Digest[32]`.
+#graft.monomorph
+pub fn digest_from_hash(h : @blake3.Hash) -> Digest[32] {
+  make_digest[32](h.to_bytes())
+}
+
+///|
+/// Lowers directly to the compile-time constant length `N` (rejecting `N <= 0`).
+#graft.monomorph
+pub fn[const N : Int] digest_len() -> Int32 {
+  #inline match N <= 0 {
+    true =>
+      @graft.compile_error!("blake3/typed: Digest length N must be positive")
+    false => @tuple.const_int[N]()
+  }
+}
+
+///|
+/// Reads an exact `N`-byte `Digest[N]` from a seekable `@blake3.OutputReader`.
+#graft.monomorph
+pub fn[const N : Int] xof_read(
+  reader : @blake3.OutputReader,
+) -> ValidDigest[N] {
+  #inline match N <= 0 {
+    true =>
+      @graft.compile_error!("blake3/typed: Digest length N must be positive")
+    false => make_digest[N](read_xof_bytes(reader, @tuple.const_int[N]()))
+  }
+}
+
+///|
+/// Computes a fixed-length `N`-byte BLAKE3 XOF digest of `data` (rejecting `N <= 0` at compile time).
+#graft.monomorph
+pub fn[const N : Int] hash_xof(data : BytesView) -> ValidDigest[N] {
+  #inline match N <= 0 {
+    true =>
+      @graft.compile_error!("blake3/typed: Digest length N must be positive")
+    false => make_digest[N](hash_xof_bytes(data, @tuple.const_int[N]()))
+  }
+}
+
+///|
+/// Computes a fixed-length `N`-byte keyed BLAKE3 XOF MAC of `data`.
+#graft.monomorph
+pub fn[const N : Int] keyed_xof(
+  key : BytesView,
+  data : BytesView,
+) -> ValidDigest[N] raise @blake3.Blake3Error {
+  #inline match N <= 0 {
+    true =>
+      @graft.compile_error!("blake3/typed: Digest length N must be positive")
+    false => make_digest[N](keyed_xof_bytes(key, data, @tuple.const_int[N]()))
+  }
+}
+
+///|
+/// Derives a fixed-length `N`-byte BLAKE3 XOF key for `context` and `key_material`.
+#graft.monomorph
+pub fn[const N : Int] derive_key_xof(
+  context : String,
+  key_material : BytesView,
+) -> ValidDigest[N] {
+  #inline match N <= 0 {
+    true =>
+      @graft.compile_error!("blake3/typed: Digest length N must be positive")
+    false =>
+      make_digest[N](
+        derive_key_xof_bytes(context, key_material, @tuple.const_int[N]()),
+      )
+  }
+}
+
+///|
+/// Constructs a `Digest[N]` after verifying `bytes.length() == N`.
+#graft.monomorph
+pub fn[const N : Int] digest_from_bytes(
+  bytes : BytesView,
+) -> ValidDigest[N] raise TypedDigestError {
+  #inline match N <= 0 {
+    true =>
+      @graft.compile_error!("blake3/typed: Digest length N must be positive")
+    false => make_digest[N](check_digest_bytes(bytes, @tuple.const_int[N]()))
+  }
+}
+
+///|
+/// Safely truncates `Digest[From]` to `Digest[To]` with compile-time proof `0 < To <= From`.
+#graft.monomorph
+pub fn[const From : Int, const To : Int] truncate_digest(
+  d : Digest[From],
+) -> CanTruncate[From, To] {
+  #inline match To <= 0 {
+    true =>
+      @graft.compile_error!(
+        "blake3/typed: truncated digest length must be positive",
+      )
+    false =>
+      #inline match To > From {
+        true =>
+          @graft.compile_error!(
+            "blake3/typed: cannot truncate Digest to a larger length",
+          )
+        false =>
+          make_digest[To](d.to_bytes()[:@tuple.const_int[To]()].to_owned())
+      }
+  }
+}
+
+///|
+/// Lowers directly to the compile-time domain context string literal for `Domain`.
+#graft.monomorph
+pub fn[Domain : Label] domain_context() -> String {
+  #inline match LabelEq[Domain, ""] {
+    true =>
+      @graft.compile_error!("blake3/typed: Domain label must be non-empty")
+    false => @tuple.label_name[Domain]()
+  }
+}
+
+///|
+/// Creates a domain-separated `KeyedHasher[Domain]` whose BLAKE3 KDF context
+/// is derived automatically from the compile-time `Label` `Domain`.
+#graft.monomorph
+pub fn[Domain : Label] new_keyed_hasher() -> ValidDomainHasher[Domain] {
+  #inline match LabelEq[Domain, ""] {
+    true =>
+      @graft.compile_error!(
+        "blake3/typed: KeyedHasher Domain label must be non-empty",
+      )
+    false =>
+      make_keyed_hasher[Domain](
+        @blake3.Hasher::new_derive_key(@tuple.label_name[Domain]()),
+      )
+  }
+}
+
+///|
+/// Feeds `data` into a domain-separated `KeyedHasher[Domain]`.
+pub fn[Domain] KeyedHasher::update(
+  self : KeyedHasher[Domain],
+  data : BytesView,
+) -> Unit {
+  self.inner.update(data)
+}
+
+///|
+/// Resets a `KeyedHasher[Domain]` back to its initial domain-derived state.
+pub fn[Domain] KeyedHasher::reset(self : KeyedHasher[Domain]) -> Unit {
+  self.inner.reset()
+}
+
+///|
+/// Finalizes a `KeyedHasher[Domain]` into a 32-byte `DomainDigest[Domain, 32]`.
+#graft.monomorph
+pub fn[Domain] KeyedHasher::finalize(
+  self : KeyedHasher[Domain],
+) -> DomainDigest[Domain, 32] {
+  make_domain_digest[Domain, 32](finalize_keyed_bytes(self))
+}
+
+///|
+/// Finalizes a `KeyedHasher[Domain]` into a seekable `@blake3.OutputReader`.
+pub fn[Domain] KeyedHasher::finalize_xof(
+  self : KeyedHasher[Domain],
+) -> @blake3.OutputReader {
+  self.inner.finalize_xof()
+}
+
+///|
+/// Finalizes a `KeyedHasher[Domain]` into an arbitrary compile-time `N`-byte `DomainDigest[Domain, N]`.
+#graft.monomorph
+pub fn[Domain : Label, const N : Int] finalize_domain_xof(
+  h : KeyedHasher[Domain],
+) -> ValidDomainDigest[Domain, N] {
+  #inline match LabelEq[Domain, ""] {
+    true =>
+      @graft.compile_error!("blake3/typed: Domain label must be non-empty")
+    false =>
+      #inline match N <= 0 {
+        true =>
+          @graft.compile_error!(
+            "blake3/typed: DomainDigest length N must be positive",
+          )
+        false =>
+          make_domain_digest[Domain, N](
+            read_xof_bytes(h.finalize_xof(), @tuple.const_int[N]()),
+          )
+      }
+  }
+}
+
+///|
+/// One-shot 32-byte domain-separated BLAKE3 KDF hash for compile-time `Domain`.
+#graft.monomorph
+pub fn[Domain : Label] domain_hash(
+  data : BytesView,
+) -> ValidDomainDigest[Domain, 32] {
+  #inline match LabelEq[Domain, ""] {
+    true =>
+      @graft.compile_error!("blake3/typed: Domain label must be non-empty")
+    false =>
+      make_domain_digest[Domain, 32](
+        domain_hash_bytes(@tuple.label_name[Domain](), data),
+      )
+  }
+}
+
+///|
+/// One-shot `N`-byte domain-separated BLAKE3 XOF KDF hash for compile-time `Domain`.
+#graft.monomorph
+pub fn[Domain : Label, const N : Int] domain_hash_xof(
+  data : BytesView,
+) -> ValidDomainDigest[Domain, N] {
+  #inline match LabelEq[Domain, ""] {
+    true =>
+      @graft.compile_error!("blake3/typed: Domain label must be non-empty")
+    false =>
+      #inline match N <= 0 {
+        true =>
+          @graft.compile_error!(
+            "blake3/typed: DomainDigest length N must be positive",
+          )
+        false =>
+          make_domain_digest[Domain, N](
+            derive_key_xof_bytes(
+              @tuple.label_name[Domain](),
+              data,
+              @tuple.const_int[N](),
+            ),
+          )
+      }
+  }
+}
+
+///|
+/// Returns the raw bytes of a `DomainDigest[Domain, N]`.
+pub fn[Domain, N] DomainDigest::to_bytes(
+  self : DomainDigest[Domain, N],
+) -> Bytes {
+  self.raw
+}
+
+///|
+/// Returns the byte length `N` of a `DomainDigest[Domain, N]`.
+pub fn[Domain, N] DomainDigest::length(
+  self : DomainDigest[Domain, N],
+) -> Int32 {
+  self.raw.length()
+}
+
+///|
+/// Returns the lowercase hexadecimal encoding of a `DomainDigest[Domain, N]`.
+pub fn[Domain, N] DomainDigest::to_hex(
+  self : DomainDigest[Domain, N],
+) -> String {
+  bytes_to_hex_str(self.raw)
+}
+
+///|
+/// Constant-time equality between two `DomainDigest`s sharing identical `Domain` and `N`.
+pub fn[Domain, N] DomainDigest::ct_eq(
+  self : DomainDigest[Domain, N],
+  other : DomainDigest[Domain, N],
+) -> Bool {
+  ct_eq_bytes(self.raw, other.raw)
+}

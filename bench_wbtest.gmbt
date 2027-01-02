@@ -1,0 +1,41 @@
+///|
+type BenchCase = #(name : String, data : Bytes)
+
+///|
+fn bench_one_shot(spec : BenchCase) using (b : @bench.Bench) -> Unit {
+  let #(name~, data~) = spec
+  let view = data[:]
+  b.bench(
+    name~,
+    count=1U,
+    () => {
+      let h = hash(view)
+      b.keep(h.to_bytes()[0])
+    },
+  )
+}
+
+///|
+test "bench: blake3 hash 64 KiB" {
+  given b : @bench.Bench = @bench.Bench()
+  let buf = Bytes::makei(65536, fn(i) { (i % 251).to_byte() })
+  bench_one_shot(#(name = "blake3_hash_64kib", data = buf))
+}
+
+///|
+test "bench: blake3 streaming 64 KiB" {
+  let b : @bench.Bench = @bench.Bench()
+  let buf = Bytes::makei(65536, fn(i) { (i % 251).to_byte() })
+  let view = buf[:]
+  let hasher = Hasher::new()
+  b.bench(
+    name="blake3_stream_64kib",
+    count=1U,
+    () => {
+      hasher.reset()
+      hasher.update(view)
+      let h = hasher.finalize()
+      b.keep(h.to_bytes()[0])
+    },
+  )
+}

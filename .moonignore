@@ -1,0 +1,11 @@
+_build/
+target/
+.mooncakes/
+.moonagent/
+.github/
+moon.work
+parallel/
+!_gmbt_*.mbt
+!**/_gmbt_*.mbt
+!pkg.generated.gmbti
+!**/pkg.generated.gmbti

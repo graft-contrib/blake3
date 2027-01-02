@@ -1,0 +1,260 @@
+///|
+/// Exact power-of-two leaf subtree size (64 chunks = 64 KiB) preserving the
+/// canonical BLAKE3 left-leaning Merkle tree topology for all input lengths.
+const SUBTREE_BYTES : Int32 = 65536
+
+///|
+const SUBTREE_CHUNKS : UInt64 = 64UL
+
+///|
+priv enum ParallelMode {
+  Standard
+  Keyed(@blake3.Hash)
+  DeriveMaterial(@blake3.Hash)
+}
+
+///|
+type ModeSpec = #(
+  key : @blake3.Hash?,
+  is_keyed : Bool,
+  is_derive_material : Bool,
+)
+
+///|
+type SubtreeSpan = #(start : Int32, len : Int32, start_chunk : UInt64)
+
+///|
+fn ParallelMode::to_spec(self : ParallelMode) -> ModeSpec {
+  match self {
+    Standard => #(key = None, is_keyed = false, is_derive_material = false)
+    Keyed(k) => #(key = Some(k), is_keyed = true, is_derive_material = false)
+    DeriveMaterial(k) =>
+      #(key = Some(k), is_keyed = false, is_derive_material = true)
+  }
+}
+
+///|
+priv struct SubtreeJob {
+  src : @braid.SharedBytes
+  start : Int32
+  len : Int32
+  start_chunk : UInt64
+  key_bytes : Bytes
+  has_key : Bool
+  is_keyed : Bool
+  is_derive_material : Bool
+  reply : @braid.Reply[Bytes]
+}
+
+///|
+type SubtreeJobRepr = (
+  (@braid.SharedBytes, Int32, Int32, UInt64),
+  (Bytes, Bool, Bool, Bool, @braid.Reply[Bytes]),
+)
+
+///|
+impl @braid.Send for SubtreeJob with fn encode(self, w) {
+  let r : SubtreeJobRepr = (
+    (self.src, self.start, self.len, self.start_chunk),
+    (
+      self.key_bytes,
+      self.has_key,
+      self.is_keyed,
+      self.is_derive_material,
+      self.reply,
+    ),
+  )
+  @braid.write_send(w, r)
+}
+
+///|
+impl @braid.Send for SubtreeJob with fn decode(r) {
+  let (
+    (src, start, len, start_chunk),
+    (key_bytes, has_key, is_keyed, is_derive_material, reply),
+  ) : SubtreeJobRepr = @braid.read_send(r)
+  {
+    src,
+    start,
+    len,
+    start_chunk,
+    key_bytes,
+    has_key,
+    is_keyed,
+    is_derive_material,
+    reply,
+  }
+}
+
+///|
+impl @braid.Work for SubtreeJob with fn run(self, _ctx) {
+  let all = self.src.to_bytes()
+  let key_opt : @blake3.Hash? = if self.has_key {
+    Some(
+      @blake3.Hash::from_bytes(self.key_bytes[:]) catch {
+        _ => abort("blake3_parallel: invalid internal key length")
+      },
+    )
+  } else {
+    None
+  }
+  let cv = @blake3.hash_chunk_subtree(
+    all[self.start:self.start + self.len],
+    self.start_chunk,
+    key?=key_opt,
+    is_keyed=self.is_keyed,
+    is_derive_material=self.is_derive_material,
+  )
+  ignore(self.reply.resolve(cv.to_bytes()))
+}
+
+///|
+fn make_subtree_job(
+  src : @braid.SharedBytes,
+  span : SubtreeSpan,
+  key_bytes : Bytes,
+  has_key : Bool,
+  reply : @braid.Reply[Bytes],
+) using (spec : ModeSpec) -> SubtreeJob {
+  let #(start~, len~, start_chunk~) = span
+  let #(is_keyed~, is_derive_material~, ..) = spec
+  {
+    src,
+    start,
+    len,
+    start_chunk,
+    key_bytes,
+    has_key,
+    is_keyed,
+    is_derive_material,
+    reply,
+  }
+}
+
+///|
+fn combine_pair(
+  left : @blake3.Hash,
+  right : @blake3.Hash,
+  is_root : Bool,
+) using (spec : ModeSpec) -> @blake3.Hash {
+  let #(key~, is_keyed~, is_derive_material~) = spec
+  @blake3.combine_parent_cv(
+    left,
+    right,
+    key?=key,
+    is_keyed~,
+    is_derive_material~,
+    is_root~,
+  )
+}
+
+///|
+fn reduce_merkle_cvs(cvs : Array[@blake3.Hash]) using (
+  spec : ModeSpec,
+) -> @blake3.Hash {
+  let num_subtrees = cvs.length()
+  let stack : Array[@blake3.Hash] = []
+  for i in 0..<(num_subtrees - 1) {
+    let mut cur = cvs[i]
+    let mut tc = i + 1
+    while (tc & 1) == 0 {
+      let left = stack.unsafe_pop()
+      cur = combine_pair(left, cur, false)
+      tc = tc >> 1
+    }
+    stack.push(cur)
+  }
+  let mut cur = cvs[num_subtrees - 1]
+  while !stack.is_empty() {
+    let left = stack.unsafe_pop()
+    cur = combine_pair(left, cur, stack.is_empty())
+  }
+  cur
+}
+
+///|
+fn hash_parallel_mode(data : Bytes, mode : ParallelMode) -> @blake3.Hash {
+  let total = data.length()
+  let num_subtrees = (total - 1) / SUBTREE_BYTES + 1
+  let shared = @braid.SharedBytes::from_bytes(data)
+  let pool = @braid.Pool::global()
+  given spec : ModeSpec = mode.to_spec()
+  let #(key~, ..) = spec
+  let key_bytes = match key {
+    Some(k) => k.to_bytes()
+    None => b""
+  }
+  let has_key = key is Some(_)
+  let tasks : Array[@braid.Task[Bytes]] = []
+  pool.scope(
+    scope => {
+      for idx in 0..<num_subtrees {
+        let start = idx * SUBTREE_BYTES
+        let rem = total - start
+        let len = if rem < SUBTREE_BYTES { rem } else { SUBTREE_BYTES }
+        let span : SubtreeSpan = #(
+          start~,
+          len~,
+          start_chunk = idx.to_uint64() * SUBTREE_CHUNKS,
+        )
+        let (reply, task) : (
+          @braid.Reply[Bytes],
+          @braid.Task[Bytes],
+        ) = @braid.oneshot()
+        scope.spawn_work(
+          make_subtree_job(shared, span, key_bytes, has_key, reply),
+        )
+        tasks.push(task)
+      }
+    },
+  )
+  let cvs : Array[@blake3.Hash] = []
+  for task in tasks {
+    guard task.wait() is Ready(b) else {
+      abort("blake3_parallel: worker cancelled")
+    }
+    cvs.push(
+      @blake3.Hash::from_bytes(b[:]) catch {
+        _ => abort("blake3_parallel: invalid CV length")
+      },
+    )
+  }
+  reduce_merkle_cvs(cvs)
+}
+
+///|
+/// Computes the BLAKE3 hash of `data` in parallel across `@braid.Pool::global()`
+/// for inputs larger than 64 KiB.
+pub fn hash_parallel(data : Bytes) -> @blake3.Hash {
+  if data.length() <= SUBTREE_BYTES || @braid.Pool::global().threads() <= 1 {
+    return @blake3.hash(data[:])
+  }
+  hash_parallel_mode(data, .Standard)
+}
+
+///|
+/// Computes the keyed BLAKE3 MAC of `data` in parallel using an exact 32-byte `key`.
+pub fn keyed_hash_parallel(
+  key : Bytes,
+  data : Bytes,
+) -> @blake3.Hash raise @blake3.Blake3Error {
+  let k = @blake3.Hash::from_bytes(key[:])
+  if data.length() <= SUBTREE_BYTES || @braid.Pool::global().threads() <= 1 {
+    return @blake3.keyed_hash(key[:], data[:])
+  }
+  hash_parallel_mode(data, .Keyed(k))
+}
+
+///|
+/// Derives a 32-byte BLAKE3 key from `context` and `key_material` in parallel.
+pub fn derive_key_parallel(
+  context : String,
+  key_material : Bytes,
+) -> @blake3.Hash {
+  if key_material.length() <= SUBTREE_BYTES ||
+    @braid.Pool::global().threads() <= 1 {
+    return @blake3.derive_key(context, key_material[:])
+  }
+  let ctx_key = @blake3.derive_key_context(context)
+  hash_parallel_mode(key_material, .DeriveMaterial(ctx_key))
+}

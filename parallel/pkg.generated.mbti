@@ -1,0 +1,21 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/blake3_parallel"
+
+import {
+  "graft-contrib/blake3",
+}
+
+// Values
+pub fn derive_key_parallel(String, Bytes) -> @blake3.Hash
+
+pub fn hash_parallel(Bytes) -> @blake3.Hash
+
+pub fn keyed_hash_parallel(Bytes, Bytes) -> @blake3.Hash raise @blake3.Blake3Error
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

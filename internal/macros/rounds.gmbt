@@ -1,0 +1,219 @@
+///|
+/// Compile-time BLAKE3 round unroller targeting `graft/vm`.
+/// Computes the exact 7-round message schedule permutations at compile time and
+/// emits zero-allocation straight-line scalar MoonBit compression functions.
+
+///|
+type QuarterRound = #(
+  a : Int32,
+  b : Int32,
+  c : Int32,
+  d : Int32,
+  m0 : Int32,
+  m1 : Int32,
+)
+
+///|
+fn msg_permutation() -> Array[Int32] {
+  [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+}
+
+///|
+/// Computes the compile-time BLAKE3 message schedule across `rounds` rounds.
+pub fn compute_schedule(rounds : Int32) -> Array[Array[Int32]] {
+  let perm = msg_permutation()
+  let mut cur : Array[Int32] = Array::makei(16, fn(i) { i })
+  let all : Array[Array[Int32]] = []
+  for _ in 0..<rounds {
+    all.push(cur)
+    let prev = cur
+    cur = Array::makei(16, fn(i) { prev[perm[i]] })
+  }
+  all
+}
+
+///|
+fn round_specs(sched : Array[Int32]) -> Array[QuarterRound] {
+  [
+    #(a = 0, b = 4, c = 8, d = 12, m0 = sched[0], m1 = sched[1]),
+    #(a = 1, b = 5, c = 9, d = 13, m0 = sched[2], m1 = sched[3]),
+    #(a = 2, b = 6, c = 10, d = 14, m0 = sched[4], m1 = sched[5]),
+    #(a = 3, b = 7, c = 11, d = 15, m0 = sched[6], m1 = sched[7]),
+    #(a = 0, b = 5, c = 10, d = 15, m0 = sched[8], m1 = sched[9]),
+    #(a = 1, b = 6, c = 11, d = 12, m0 = sched[10], m1 = sched[11]),
+    #(a = 2, b = 7, c = 8, d = 13, m0 = sched[12], m1 = sched[13]),
+    #(a = 3, b = 4, c = 9, d = 14, m0 = sched[14], m1 = sched[15]),
+  ]
+}
+
+///|
+fn v_id(idx : Int32) -> @elab.Ident {
+  @elab.Ident::raw("v\{idx}")
+}
+
+///|
+fn m_id(idx : Int32) -> @elab.Ident {
+  @elab.Ident::raw("m\{idx}")
+}
+
+///|
+fn quote_rotr(dst : Int32, rshift : Int32, lshift : Int32) -> @elab.Quote {
+  let v = v_id(dst)
+  @graft.quote! { $v = (t >> $rshift) | (t << $lshift) }
+}
+
+///|
+fn quote_quarter_round(q : QuarterRound) -> @elab.Quote {
+  let #(a~, b~, c~, d~, m0~, m1~) = q
+  let va = v_id(a)
+  let vb = v_id(b)
+  let vc = v_id(c)
+  let vd = v_id(d)
+  let ma = m_id(m0)
+  let mb = m_id(m1)
+  let r1 = quote_rotr(d, 16, 16)
+  let r2 = quote_rotr(b, 12, 20)
+  let r3 = quote_rotr(d, 8, 24)
+  let r4 = quote_rotr(b, 7, 25)
+  @graft.quote! {
+    $va = $va + $vb + $ma
+    t = $vd ^ $va
+    $r1
+    $vc = $vc + $vd
+    t = $vb ^ $vc
+    $r2
+    $va = $va + $vb + $mb
+    t = $vd ^ $va
+    $r3
+    $vc = $vc + $vd
+    t = $vb ^ $vc
+    $r4
+  }
+}
+
+///|
+fn quote_compress_body(
+  schedule : Array[Array[Int32]],
+  full_output : Bool,
+) -> @elab.Quote {
+  let init_v : Array[@elab.Quote] = []
+  for i in 0..<8 {
+    let v = v_id(i)
+    init_v.push(@graft.quote! { let mut $v = cv[$i] })
+  }
+  let init_m : Array[@elab.Quote] = []
+  for i in 0..<16 {
+    let m = m_id(i)
+    init_m.push(@graft.quote! { let $m = block_words[$i] })
+  }
+  let rounds_q : Array[@elab.Quote] = []
+  for sched in schedule {
+    for q in round_specs(sched) {
+      rounds_q.push(quote_quarter_round(q))
+    }
+  }
+  let out_q : Array[@elab.Quote] = []
+  if full_output {
+    for i in 0..<8 {
+      let hi = i + 8
+      let vi = v_id(i)
+      let vhi = v_id(hi)
+      out_q.push(@graft.quote! { out[$hi] = $vhi ^ cv[$i] })
+      out_q.push(@graft.quote! { out[$i] = $vi ^ $vhi })
+    }
+  } else {
+    for i in 0..<8 {
+      let hi = i + 8
+      let vi = v_id(i)
+      let vhi = v_id(hi)
+      out_q.push(@graft.quote! { out_cv[$i] = $vi ^ $vhi })
+    }
+  }
+  @graft.quote! {
+    $*(init_v, "\n  ")
+    let mut v8 = BLAKE3_IV_0
+    let mut v9 = BLAKE3_IV_1
+    let mut v10 = BLAKE3_IV_2
+    let mut v11 = BLAKE3_IV_3
+    let mut v12 = (counter & 0xFFFFFFFFUL).to_uint()
+    let mut v13 = (counter >> 32).to_uint()
+    let mut v14 = block_len.reinterpret_as_uint()
+    let mut v15 = flags
+    $*(init_m, "\n  ")
+    let mut t = 0U
+    $*(rounds_q, "\n")
+    $*(out_q, "\n  ")
+  }
+}
+
+///|
+/// Generates unrolled straight-line BLAKE3 compression functions
+/// (`compress_unrolled` and `compress_cv_unrolled`) with all `rounds`
+/// quarter-rounds and message permutations precomputed at compile time.
+#graft.decl_elab("unroll_compress")
+pub fn macro_unroll_compress(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is ConstExpr(raw_body~, span~, ..) else {
+    raise @elab.ElabFail::Failed(
+      @elab.Diag::error(
+        "@blake3_gen.unroll_compress! must be used in a `const` declaration",
+      ),
+    )
+  }
+  let raw = raw_body.trim().to_owned()
+  let stx = @elab.Syntax::from_raw(raw, span~)
+  guard stx.as_int_lit() is Some(rounds64) && rounds64 > 0L else {
+    raise @elab.ElabFail::Failed(
+      @elab.Diag::error(
+        "@blake3_gen.unroll_compress! expected positive round count (got '\{raw}')",
+        span~,
+      ),
+    )
+  }
+  if rounds64 < 1L || rounds64 > 12L {
+    raise @elab.ElabFail::Failed(
+      @elab.Diag::error(
+        "@blake3_gen.unroll_compress! round count \{rounds64} must be in 1..=12",
+        span~,
+      ),
+    )
+  }
+  let rounds = rounds64.to_int()
+  let schedule = compute_schedule(rounds)
+  let full_body = quote_compress_body(schedule, true)
+  let cv_body = quote_compress_body(schedule, false)
+  let items : Array[@elab.Quote] = [
+    @graft.quote! {
+      #warnings("-unused_value")
+      fn compress_unrolled(
+        cv : FixedArray[UInt32],
+        block_words : FixedArray[UInt32],
+        counter : UInt64,
+        block_len : Int32,
+        flags : UInt32,
+        out : FixedArray[UInt32],
+      ) -> Unit {
+        $full_body
+      }
+    },
+    @graft.quote! {
+      #warnings("-unused_value")
+      fn compress_cv_unrolled(
+        cv : FixedArray[UInt32],
+        block_words : FixedArray[UInt32],
+        counter : UInt64,
+        block_len : Int32,
+        flags : UInt32,
+        out_cv : FixedArray[UInt32],
+      ) -> Unit {
+        $cv_body
+      }
+    },
+  ]
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="unrolled \{rounds} BLAKE3 compression rounds",
+  )
+}

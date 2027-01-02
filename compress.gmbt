@@ -1,0 +1,272 @@
+///|
+const BLAKE3_IV_0 : UInt32 = 0x6A09E667U
+
+///|
+const BLAKE3_IV_1 : UInt32 = 0xBB67AE85U
+
+///|
+const BLAKE3_IV_2 : UInt32 = 0x3C6EF372U
+
+///|
+const BLAKE3_IV_3 : UInt32 = 0xA54FF53AU
+
+///|
+const BLAKE3_IV_4 : UInt32 = 0x510E527FU
+
+///|
+const BLAKE3_IV_5 : UInt32 = 0x9B05688CU
+
+///|
+const BLAKE3_IV_6 : UInt32 = 0x1F83D9ABU
+
+///|
+const BLAKE3_IV_7 : UInt32 = 0x5BE0CD19U
+
+///|
+const BLAKE3_CHUNK_START : UInt32 = 1U
+
+///|
+const BLAKE3_CHUNK_END : UInt32 = 2U
+
+///|
+const BLAKE3_PARENT : UInt32 = 4U
+
+///|
+const BLAKE3_ROOT : UInt32 = 8U
+
+///|
+const BLAKE3_KEYED_HASH : UInt32 = 16U
+
+///|
+const BLAKE3_DERIVE_KEY_CONTEXT : UInt32 = 32U
+
+///|
+const BLAKE3_DERIVE_KEY_MATERIAL : UInt32 = 64U
+
+///|
+const BLAKE3_BLOCK_LEN : Int32 = 64
+
+///|
+const BLAKE3_CHUNK_LEN : Int32 = 1024
+
+///|
+const BLAKE3_KEY_LEN : Int32 = 32
+
+///|
+const BLAKE3_OUT_LEN : Int32 = 32
+
+///|
+const BLAKE3_BLOCK_WORDS : Int32 = 16
+
+///|
+const BLAKE3_CV_WORDS : Int32 = 8
+
+///|
+priv enum HashMode {
+  Standard
+  Keyed
+  DeriveContext
+  DeriveMaterial
+}
+
+///|
+fn HashMode::flags(self : HashMode) -> UInt32 {
+  match self {
+    Standard => 0U
+    Keyed => BLAKE3_KEYED_HASH
+    DeriveContext => BLAKE3_DERIVE_KEY_CONTEXT
+    DeriveMaterial => BLAKE3_DERIVE_KEY_MATERIAL
+  }
+}
+
+///|
+fn mode_from_flags(is_keyed : Bool, is_derive_material : Bool) -> HashMode {
+  if is_keyed {
+    .Keyed
+  } else if is_derive_material { .DeriveMaterial } else { .Standard }
+}
+
+///|
+type DomainCtx = #(key_words : FixedArray[UInt32], flags : UInt32)
+
+///|
+type CvDesc = #(cv : FixedArray[UInt32], block_len : Int32, flags : UInt32)
+
+///|
+type BlockOutput = #(
+  input_cv : FixedArray[UInt32],
+  block_words : FixedArray[UInt32],
+  counter : UInt64,
+  block_len : Int32,
+  flags : UInt32,
+)
+
+///|
+priv trait ByteSource {
+  byte_at(Self, Int32) -> Byte
+}
+
+///|
+impl ByteSource for FixedArray[Byte] with fn byte_at(self, off) {
+  self[off]
+}
+
+///|
+impl ByteSource for BytesView with fn byte_at(self, off) {
+  self[off]
+}
+
+///|
+#graft.monomorph
+fn[S : ByteSource] read_le_u32(data : S, off : Int32) -> UInt32 {
+  let b0 = ByteSource::byte_at(data, off).to_uint()
+  let b1 = ByteSource::byte_at(data, off + 1).to_uint()
+  let b2 = ByteSource::byte_at(data, off + 2).to_uint()
+  let b3 = ByteSource::byte_at(data, off + 3).to_uint()
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+///|
+fn read_le_u32_fixed(data : FixedArray[Byte], off : Int32) -> UInt32 {
+  read_le_u32(data, off)
+}
+
+///|
+fn read_le_u32_view(data : BytesView, off : Int32) -> UInt32 {
+  read_le_u32(data, off)
+}
+
+///|
+fn write_le_u32_fixed(dst : FixedArray[Byte], off : Int32, v : UInt32) -> Unit {
+  dst[off] = (v & 0xFFU).reinterpret_as_int().to_byte()
+  dst[off + 1] = ((v >> 8) & 0xFFU).reinterpret_as_int().to_byte()
+  dst[off + 2] = ((v >> 16) & 0xFFU).reinterpret_as_int().to_byte()
+  dst[off + 3] = ((v >> 24) & 0xFFU).reinterpret_as_int().to_byte()
+}
+
+///|
+fn words_from_block(
+  block : FixedArray[Byte],
+  out : FixedArray[UInt32],
+) -> Unit {
+  for i in 0..<BLAKE3_BLOCK_WORDS {
+    out[i] = read_le_u32_fixed(block, i * 4)
+  }
+}
+
+///|
+fn iv_words() -> FixedArray[UInt32] {
+  [
+    BLAKE3_IV_0,
+    BLAKE3_IV_1,
+    BLAKE3_IV_2,
+    BLAKE3_IV_3,
+    BLAKE3_IV_4,
+    BLAKE3_IV_5,
+    BLAKE3_IV_6,
+    BLAKE3_IV_7,
+  ]
+}
+
+///|
+fn key_words_from_bytes(key : BytesView) -> FixedArray[UInt32] {
+  let out = FixedArray::make(BLAKE3_CV_WORDS, 0U)
+  for i in 0..<BLAKE3_CV_WORDS {
+    out[i] = read_le_u32_view(key, i * 4)
+  }
+  out
+}
+
+///|
+fn words_to_bytes(words : FixedArray[UInt32]) -> Bytes {
+  let out = FixedArray::make(BLAKE3_OUT_LEN, b'\x00')
+  for i in 0..<BLAKE3_CV_WORDS {
+    write_le_u32_fixed(out, i * 4, words[i])
+  }
+  out.unsafe_reinterpret_as_bytes()
+}
+
+///|
+fn copy_words8(src : FixedArray[UInt32]) -> FixedArray[UInt32] {
+  FixedArray::makei(BLAKE3_CV_WORDS, fn(i) { src[i] })
+}
+
+///|
+fn compress_cv_desc(
+  desc : CvDesc,
+  block_words : FixedArray[UInt32],
+  counter : UInt64,
+  out_cv : FixedArray[UInt32],
+) -> Unit {
+  let #(cv~, block_len~, flags~) = desc
+  let full = FixedArray::make(BLAKE3_BLOCK_WORDS, 0U)
+  hw_blake3_compress(cv, block_words, counter, block_len, flags, full)
+  for i in 0..<BLAKE3_CV_WORDS {
+    out_cv[i] = full[i]
+  }
+}
+
+///|
+fn output_chaining_value(out : BlockOutput) -> FixedArray[UInt32] {
+  let #(input_cv~, block_words~, counter~, block_len~, flags~) = out
+  let cv_out = FixedArray::make(BLAKE3_CV_WORDS, 0U)
+  let desc : CvDesc = #(cv = input_cv, block_len~, flags~)
+  compress_cv_desc(desc, block_words, counter, cv_out)
+  cv_out
+}
+
+///|
+fn compress_root_block(
+  block_idx : UInt64,
+  words_out : FixedArray[UInt32],
+) using (out : BlockOutput) -> Unit {
+  let root = #(..out, flags = out.flags | BLAKE3_ROOT)
+  let #(input_cv~, block_words~, block_len~, flags~, ..) = root
+  hw_blake3_compress(
+    input_cv,
+    block_words,
+    block_idx,
+    block_len,
+    flags,
+    words_out,
+  )
+}
+
+///|
+fn make_parent_output(
+  left_cv : FixedArray[UInt32],
+  right_cv : FixedArray[UInt32],
+) using (ctx : DomainCtx) -> BlockOutput {
+  let #(key_words~, flags~) = ctx
+  let bw = FixedArray::make(BLAKE3_BLOCK_WORDS, 0U)
+  for i in 0..<BLAKE3_CV_WORDS {
+    bw[i] = left_cv[i]
+    bw[i + BLAKE3_CV_WORDS] = right_cv[i]
+  }
+  #(
+    input_cv = copy_words8(key_words),
+    block_words = bw,
+    counter = 0UL,
+    block_len = BLAKE3_BLOCK_LEN,
+    flags = flags | BLAKE3_PARENT,
+  )
+}
+
+///|
+fn parent_cv_ctx(
+  left_cv : FixedArray[UInt32],
+  right_cv : FixedArray[UInt32],
+) using (ctx : DomainCtx) -> FixedArray[UInt32] {
+  output_chaining_value(make_parent_output(left_cv, right_cv))
+}
+
+///|
+fn hash_single_full_chunk(
+  counter : UInt64,
+  data : BytesView,
+  off : Int32,
+  out_cv : FixedArray[UInt32],
+) using (ctx : DomainCtx) -> Unit {
+  let #(key_words~, flags~) = ctx
+  hw_blake3_compress_chunk(key_words, counter, data, off, flags, out_cv)
+}
